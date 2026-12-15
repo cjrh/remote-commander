@@ -4,7 +4,9 @@ use remote_commander::store;
 mod tray;
 mod zoom;
 
-use iced::widget::{button, checkbox, column, container, row, scrollable, space, text, text_input};
+use iced::widget::{
+    button, checkbox, column, container, row, scrollable, space, stack, svg, text, text_input,
+};
 use iced::{
     Alignment::Center, Color, Element, Font, Length::Fill, Size, Subscription, Task, window,
 };
@@ -44,6 +46,7 @@ enum Page {
 }
 struct State {
     theme: Arc<ThemeConfig>,
+    pattern: svg::Handle,
     window: Option<window::Id>,
     tray: bool,
     zoom: zoom::Zoom,
@@ -78,6 +81,7 @@ enum Msg {
 fn boot(theme: Arc<ThemeConfig>) -> (State, Task<Msg>) {
     let mut s = State {
         theme,
+        pattern: svg::Handle::from_memory(include_bytes!("../packaging/fractal.svg").as_slice()),
         window: None,
         tray: false,
         zoom: Default::default(),
@@ -224,6 +228,26 @@ fn update(s: &mut State, msg: Msg) -> Task<Msg> {
     }
     Task::none()
 }
+fn input_style(theme: &iced::Theme, status: text_input::Status) -> text_input::Style {
+    let mut style = text_input::default(theme, status);
+    style.placeholder = Color {
+        a: 0.75,
+        ..theme.palette().text
+    };
+    style.border.radius = 6.into();
+    style
+}
+
+fn selected_tab(theme: &iced::Theme, status: button::Status) -> button::Style {
+    let mut style = button::primary(theme, status);
+    if status == button::Status::Active {
+        style.background = Some(theme.palette().danger.into());
+        style.text_color = theme.palette().background;
+    }
+    style.border.radius = 6.into();
+    style
+}
+
 fn action(label: &str, enabled: bool, op: Action) -> Element<'_, Msg> {
     button(text(label).size(15))
         .padding([9, 16])
@@ -232,7 +256,7 @@ fn action(label: &str, enabled: bool, op: Action) -> Element<'_, Msg> {
 }
 fn view(s: &State, _: window::Id) -> Element<'_, Msg> {
     let p = s.theme.theme().palette();
-    let muted = Color { a: 0.68, ..p.text };
+    let muted = Color { a: 0.82, ..p.text };
     let snap = s.snapshot.as_ref();
     let installed = snap.is_some_and(|v| v.installed);
     let active = snap.is_some_and(|v| matches!(v.active, Ok(true)));
@@ -265,7 +289,10 @@ fn view(s: &State, _: window::Id) -> Element<'_, Msg> {
     };
     let header = row![
         column![
-            text("Remote Commander").size(29),
+            text("Remote Commander").size(29).font(Font {
+                weight: iced::font::Weight::Bold,
+                ..Font::DEFAULT
+            }),
             text("Local command broker").size(15).color(muted)
         ]
         .spacing(3),
@@ -292,7 +319,7 @@ fn view(s: &State, _: window::Id) -> Element<'_, Msg> {
             button(text(name))
                 .padding([9, 18])
                 .style(if page == s.page {
-                    button::primary
+                    selected_tab
                 } else {
                     button::text
                 })
@@ -344,12 +371,14 @@ fn view(s: &State, _: window::Id) -> Element<'_, Msg> {
             );
             let hints = "Use an absolute executable path and exact arguments. {n} matches a positive number. Commands run from / with host access. Never allow commands that print credentials.";
             let command = text_input("/usr/bin/gh pr view {n} --repo owner/repo", &s.command)
+                .style(input_style)
                 .on_input(Msg::Command)
                 .padding(10);
             let project = text_input(
                 "Optional project path (client-reported, unverified)",
                 &s.project,
             )
+            .style(input_style)
             .on_input(Msg::Project)
             .padding(10);
             let ask = checkbox(s.ask).label("Ask every time").on_toggle(Msg::Ask);
@@ -424,6 +453,7 @@ fn view(s: &State, _: window::Id) -> Element<'_, Msg> {
         }
         Page::Activity => {
             let filter = text_input("Filter activity", &s.filter)
+                .style(input_style)
                 .on_input(Msg::Filter)
                 .width(240)
                 .padding(8);
@@ -485,11 +515,24 @@ fn view(s: &State, _: window::Id) -> Element<'_, Msg> {
             }
         }
     }
+    let pattern = svg(s.pattern.clone())
+        .width(Fill)
+        .height(Fill)
+        .content_fit(iced::ContentFit::Cover)
+        .style(move |_, _| svg::Style {
+            color: Some(p.primary),
+        })
+        .opacity(0.12_f32);
     root = root.push(
-        container(scrollable(content.padding(20)))
-            .themed(s.theme.container())
-            .width(Fill)
-            .height(Fill),
+        container(stack![
+            pattern,
+            scrollable(content.padding(17)).width(Fill).height(Fill)
+        ])
+        .padding(5)
+        .clip(true)
+        .themed(s.theme.container())
+        .width(Fill)
+        .height(Fill),
     );
     container(root).padding(26).width(Fill).height(Fill).into()
 }

@@ -1,50 +1,22 @@
-# remote-commander theme — consumed by the `iced-themer` crate.
-#
-# This file is embedded into the binary at compile time (see main.rs), so the
-# app is themed no matter which directory it is launched from. The [palette]
-# drives iced's overall Theme (window background, scrollbars, default widget
-# colours, and the colours read back via Theme::palette()). [container] styles
-# raised panels. Every per-widget section is optional.
+name = "Remote Commander"
 
-name = "remote-commander Dark"
-
-# Define colours once; reference them with $name. Derived shades use the
-# transformation functions iced-themer provides:
-#   darken / lighten / saturate / desaturate / tint / shade / greyscale /
-#   spin / mix   — e.g. "lighten($primary, 8%)".
 [variables]
-bg        = "#101724"   # window background
-bg-raised = "#192436"   # panels sit on top of the window
-text      = "#e2ebfc"
-primary   = "#93bcff"   # blue — neutral actions
-success   = "#78e6c6"   # green — positive / additive actions
-warning   = "#e0af68"   # amber
-danger    = "#f7768e"   # red — destructive actions
+olive     = "#111205"
+burgundy  = "#5C1710"
+coral     = "#FB4A47"
+salmon    = "#E98A7C"
+sand      = "#D3B5AC"
 
 [palette]
-background = "$bg"
-text       = "$text"
-primary    = "$primary"
-success    = "$success"
-warning    = "$warning"
-danger     = "$danger"
+background = "$olive"
+text       = "$sand"
+primary    = "$salmon"
+success    = "tint($sand, 45%)"
+warning    = "$salmon"
+danger     = "$coral"
 
 [container]
-background    = "$bg-raised"
-border-radius = 10.0
+background    = "shade($burgundy, 72%)"
+border-radius = 14.0
 border-width  = 1.0
-border-color  = "#ffffff12"
-
-# Optional: style widgets from TOML instead of in Rust. Status sub-tables
-# (hovered, pressed, disabled, …) inherit the base and override only what they
-# set. Supported sections: [button] [checkbox] [container] [progress-bar]
-# [radio] [slider] [text-input] [toggler].
-#
-# [button]
-# background    = "$primary"
-# text-color    = "#14161f"
-# border-radius = 8.0
-# [button.hovered]
-# background = "lighten($primary, 8%)"
-# [button.pressed]
-# background = "darken($primary, 15%)"
+border-color  = "$burgundy"

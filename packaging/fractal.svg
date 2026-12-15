@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     width="960" height="560" viewBox="0 0 960 560">
+  <!-- Three fixed subdivisions. The widget supplies the colour. -->
+  <defs>
+    <g id="cell">
+      <path d="M0 0 H64 L32 55.43 Z"/>
+      <circle r="2.5" fill="white" stroke="none"/>
+    </g>
+    <g id="cluster">
+      <use xlink:href="#cell"/>
+      <use xlink:href="#cell" x="64"/>
+      <use xlink:href="#cell" x="32" y="55.43"/>
+    </g>
+    <g id="net">
+      <use xlink:href="#cluster"/>
+      <use xlink:href="#cluster" x="128"/>
+      <use xlink:href="#cluster" x="64" y="110.86"/>
+    </g>
+    <g id="corner">
+      <use xlink:href="#net" opacity=".55"/>
+      <use xlink:href="#net" x="256"/>
+      <use xlink:href="#net" x="128" y="221.72" opacity=".4"/>
+    </g>
+  </defs>
+  <g fill="none" stroke="white" stroke-width="1.5" stroke-linejoin="round">
+    <use xlink:href="#corner" transform="translate(550 -36)"/>
+    <use xlink:href="#corner" transform="translate(410 596) rotate(180)"/>
+  </g>
+</svg>
