@@ -4,7 +4,7 @@ use nix::{
     unistd::{Pid, getuid},
 };
 use remote_commander::*;
-use rusqlite::params;
+use rusqlite::{TransactionBehavior, params};
 use std::{
     os::{fd::FromRawFd, unix::process::ExitStatusExt},
     path::Component,
@@ -28,6 +28,11 @@ async fn main() -> Result<()> {
     );
     // systemd hands ownership of its one listening socket to this process at fd 3.
     let listener = unsafe { std::os::unix::net::UnixListener::from_raw_fd(3) };
+    // Activation descriptors survive exec. Keep only a close-on-exec copy
+    // before accepting any requests or spawning host programs.
+    let private_listener = listener.try_clone()?;
+    drop(listener);
+    let listener = private_listener;
     listener.set_nonblocking(true)?;
     let listener = UnixListener::from_std(listener)?;
     let db = store::open()?;
@@ -66,22 +71,29 @@ async fn handle(req: Request, io: &mut UnixStream) -> Result<Reply> {
             .directory
             .components()
             .any(|c| c == Component::ParentDir);
-    let selected = store::rules(&db)?
-        .into_iter()
-        .find_map(|r| r.resolve(&req).map(|w| (r, w)));
-    let Some((rule, words)) = selected.filter(|_| valid) else {
-        db.execute(
-            "INSERT INTO log(label,status) VALUES('Unmatched request','Denied')",
-            [],
+    let (id, rule, words) = {
+        // Serialize the policy check and claim with edits from the manager.
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let selected = store::rules(&tx)?
+            .into_iter()
+            .find_map(|r| r.resolve(&req).map(|w| (r, w)));
+        let Some((rule, words)) = selected.filter(|_| valid) else {
+            tx.execute(
+                "INSERT INTO log(label,status) VALUES('Unmatched request','Denied')",
+                [],
+            )?;
+            tx.commit()?;
+            return Ok(Reply::error(126, "no matching permission"));
+        };
+        let label = shell_words::join(&words);
+        tx.execute(
+            "INSERT INTO log(label,status,rule) VALUES(?,?,?)",
+            params![label, if rule.ask { "Pending" } else { "Running" }, rule.id],
         )?;
-        return Ok(Reply::error(126, "no matching permission"));
+        let id = tx.last_insert_rowid();
+        tx.commit()?;
+        (id, rule, words)
     };
-    let label = shell_words::join(&words);
-    db.execute(
-        "INSERT INTO log(label,status,rule) VALUES(?,?,?)",
-        params![label, if rule.ask { "Pending" } else { "Running" }, rule.id],
-    )?;
-    let id = db.last_insert_rowid();
     if rule.ask {
         let mut buf = [0];
         let pending = &mut db;
@@ -104,14 +116,30 @@ async fn handle(req: Request, io: &mut UnixStream) -> Result<Reply> {
             db.execute("UPDATE log SET status=? WHERE id=?", params![decision, id])?;
             return Ok(Reply::error(126, "approval denied or expired"));
         }
-        let current = store::rules(&db)?
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Resolve in priority order again, including any newly added rules.
+        let current = store::rules(&tx)?
             .into_iter()
-            .any(|r| r.id == rule.id && r.resolve(&req) == Some(words.clone()));
+            .find_map(|r| r.resolve(&req).map(|w| (r.id, w)))
+            .is_some_and(|(rule_id, w)| rule_id == rule.id && w == words);
         if !current {
-            db.execute("UPDATE log SET status='Revoked' WHERE id=?", [id])?;
+            tx.execute(
+                "UPDATE log SET status='Revoked' WHERE id=? AND status='Approved'",
+                [id],
+            )?;
+            tx.commit()?;
             return Ok(Reply::error(126, "permission revoked"));
         }
-        db.execute("UPDATE log SET status='Running' WHERE id=?", [id])?;
+        let claimed = tx.execute("UPDATE log SET status='Running' WHERE id=? AND status='Approved' AND ts > unixepoch()-60", [id])?;
+        if claimed == 0 {
+            tx.execute(
+                "UPDATE log SET status='Expired' WHERE id=? AND status='Approved'",
+                [id],
+            )?;
+            tx.commit()?;
+            return Ok(Reply::error(126, "approval no longer valid"));
+        }
+        tx.commit()?;
     }
     let reply = execute(&words).await.unwrap_or_else(|e| {
         eprintln!("Invocation {id}: {e}");

@@ -19,7 +19,7 @@ without stopping the service.
    **Stop server** stops both. Starting does not enable automatic login startup.
 4. Save an exact permission in **Permissions**. Start with `/usr/bin/printf hello`
    and leave **Ask every time** checked. In a terminal run
-   `remote-command printf hello`. In **Activity**, select **Allow once**.
+   `remote-command printf hello`. In **Activity**, select **Review**, verify the command, then select **Allow once**.
    Without approval the request expires after 60 seconds.
 
 Closing hides the window if a StatusNotifier tray host is available. Use
@@ -66,7 +66,8 @@ tokens if the goal is to keep credentials away from the agent.
 - No commands are allowed initially. Enter an absolute trusted executable and
   exact arguments. Shell-style quoting groups words. There is no shell
   evaluation. The client supplies the basename and arguments in the same order.
-  A whole argument `{n}` matches a positive decimal 32-bit unsigned integer.
+  A whole argument `{n}` matches a positive decimal 32-bit unsigned integer
+  with at most ten digits.
   Saving the same command replaces its project filter and approval setting.
 - The reported project directory is a convenience filter for the named
   directory and descendants. A client can forge it. Every client able to
@@ -90,7 +91,8 @@ tokens if the goal is to keep credentials away from the agent.
   `~/.local/state`). Matched command arguments are recorded. Never put
   secrets in rules. Unmatched arguments and command output are omitted.
   Activity shows up to 300 entries with pending requests first. Expired
-  rows are pruned on database open and every minute while serving.
+  rows are pruned on database open and every minute while serving. History
+  is capped at roughly 10,000 rows, with active requests retained until resolved.
 
 ## Build and test
 

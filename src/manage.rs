@@ -17,7 +17,7 @@ pub enum Action {
 #[derive(Clone, Debug)]
 pub struct Snapshot {
     pub installed: bool,
-    pub active: bool,
+    pub active: Result<bool, String>,
     pub rules: Vec<Rule>,
     pub history: Vec<Entry>,
     pub notice: Option<String>,
@@ -105,10 +105,7 @@ pub fn perform(action: Action) -> Result<Snapshot> {
             Some("Permission removed.")
         }
         Action::Decide(id, yes) => {
-            db.execute(
-                "UPDATE log SET status=? WHERE id=? AND status='Pending'",
-                rusqlite::params![if yes { "Approved" } else { "Denied" }, id],
-            )?;
+            store::decide(&db, id, yes)?;
             None
         }
     };
@@ -118,7 +115,7 @@ pub fn perform(action: Action) -> Result<Snapshot> {
         && bin.join("remote-command").is_file();
     Ok(Snapshot {
         installed,
-        active: installed && active()?,
+        active: active().map_err(|e| e.to_string()),
         rules: store::rules(&db)?,
         history: store::history(&db)?,
         notice: notice.map(str::to_owned),

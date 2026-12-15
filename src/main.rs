@@ -51,6 +51,7 @@ struct State {
     snapshot: Option<Snapshot>,
     busy: bool,
     last_pending: i64,
+    review: Option<i64>,
     notice: String,
     error: bool,
     command: String,
@@ -64,6 +65,7 @@ enum Msg {
     Tray(tray::Event),
     Close(window::Id),
     Page(Page),
+    Review(Option<i64>),
     Run(Action),
     CheckQueue,
     Pending(i64),
@@ -83,6 +85,7 @@ fn boot(theme: Arc<ThemeConfig>) -> (State, Task<Msg>) {
         snapshot: None,
         busy: false,
         last_pending: 0,
+        review: None,
         notice: String::new(),
         error: false,
         command: String::new(),
@@ -135,6 +138,7 @@ fn update(s: &mut State, msg: Msg) -> Task<Msg> {
             if !s.tray {
                 return iced::exit();
             }
+            s.review = None;
             s.window = None;
             return window::close(id);
         }
@@ -147,7 +151,9 @@ fn update(s: &mut State, msg: Msg) -> Task<Msg> {
         Msg::Tray(tray::Event::Open) => return open_window(s),
         Msg::Tray(tray::Event::Quit) => return iced::exit(),
         Msg::Zoom(z) => s.zoom.apply(z),
+        Msg::Review(id) => s.review = id,
         Msg::Page(p) => {
+            s.review = None;
             s.page = p;
             s.notice.clear();
         }
@@ -178,6 +184,9 @@ fn update(s: &mut State, msg: Msg) -> Task<Msg> {
             if s.busy {
                 return Task::none();
             }
+            if matches!(action, Action::Decide(..)) {
+                s.review = None;
+            }
             s.busy = true;
             return Task::perform(
                 async move {
@@ -191,7 +200,7 @@ fn update(s: &mut State, msg: Msg) -> Task<Msg> {
         }
         Msg::Done(Ok(mut snap)) => {
             s.busy = false;
-            if s.snapshot.is_none() && !snap.installed {
+            if s.snapshot.is_none() && !snap.installed && !matches!(snap.active, Ok(true)) {
                 s.page = Page::Setup
             }
             if let Some(note) = snap.notice.take() {
@@ -226,21 +235,27 @@ fn view(s: &State, _: window::Id) -> Element<'_, Msg> {
     let muted = Color { a: 0.68, ..p.text };
     let snap = s.snapshot.as_ref();
     let installed = snap.is_some_and(|v| v.installed);
-    let active = snap.is_some_and(|v| v.active);
+    let active = snap.is_some_and(|v| matches!(v.active, Ok(true)));
+    let status_error = snap.and_then(|v| v.active.as_ref().err());
     let status = match (snap, installed, active) {
         (None, _, _) => "Checking…",
-        (_, false, _) => "Not installed",
+        _ if status_error.is_some() => "Status unavailable",
+        (_, false, false) => "Not installed",
         (_, _, true) => "Listening",
         _ => "Stopped",
     };
     let pending = snap.map_or(0, |v| {
         v.history.iter().filter(|e| e.status == "Pending").count()
     });
-    let control = if installed {
+    let control = if installed || active {
         if active {
             action("Stop server", !s.busy, Action::Stop)
         } else {
-            action("Start server", !s.busy, Action::Start)
+            action(
+                "Start server",
+                !s.busy && status_error.is_none(),
+                Action::Start,
+            )
         }
     } else {
         button("Set up server")
@@ -285,6 +300,9 @@ fn view(s: &State, _: window::Id) -> Element<'_, Msg> {
         );
     }
     let mut root = column![header, tabs].spacing(20);
+    if let Some(error) = status_error {
+        root = root.push(text(error).size(15).color(p.danger));
+    }
     if !s.notice.is_empty() {
         root = root.push(
             text(&s.notice)
@@ -373,6 +391,37 @@ fn view(s: &State, _: window::Id) -> Element<'_, Msg> {
                 }
             }
         }
+        Page::Activity if s.review.is_some() => {
+            // Never approve by position in a list that refreshes under the pointer.
+            let selected = snap.and_then(|data| {
+                data.history
+                    .iter()
+                    .find(|e| Some(e.id) == s.review && e.status == "Pending")
+            });
+            content = content.push(text("Review host command").size(22));
+            if let Some(e) = selected {
+                content = content
+                    .push(text(format!(
+                        "Request #{} at {} runs from / with your account’s access.",
+                        e.id, e.time
+                    )))
+                    .push(text(&e.label).font(Font::MONOSPACE).size(16))
+                    .push(
+                        row![
+                            action("Deny", !s.busy, Action::Decide(e.id, false)),
+                            action("Allow once", !s.busy, Action::Decide(e.id, true))
+                        ]
+                        .spacing(12),
+                    );
+            } else {
+                content = content.push(text("This request is no longer pending."));
+            }
+            content = content.push(
+                button("Back to activity")
+                    .on_press(Msg::Review(None))
+                    .padding(10),
+            );
+        }
         Page::Activity => {
             let filter = text_input("Filter activity", &s.filter)
                 .on_input(Msg::Filter)
@@ -385,13 +434,15 @@ fn view(s: &State, _: window::Id) -> Element<'_, Msg> {
                         .align_y(Center),
                 )
                 .push(text(note).size(14).color(muted));
+            let query = s.filter.to_lowercase();
             let mut shown = 0;
             if let Some(data) = snap {
                 for e in &data.history {
-                    if e.status != "Pending"
+                    if !query.is_empty()
+                        && e.status != "Pending"
                         && !format!("{} {}", e.label, e.status)
                             .to_lowercase()
-                            .contains(&s.filter.to_lowercase())
+                            .contains(&query)
                     {
                         continue;
                     }
@@ -403,9 +454,11 @@ fn view(s: &State, _: window::Id) -> Element<'_, Msg> {
                     .align_y(Center)
                     .spacing(16);
                     if e.status == "Pending" {
-                        line = line
-                            .push(action("Deny", !s.busy, Action::Decide(e.id, false)))
-                            .push(action("Allow once", !s.busy, Action::Decide(e.id, true)));
+                        line = line.push(
+                            button("Review")
+                                .on_press(Msg::Review(Some(e.id)))
+                                .padding([9, 16]),
+                        );
                     } else {
                         line = line.push(text(&e.status).size(15).color(match e.status.as_str() {
                             "Exit 0" => p.success,

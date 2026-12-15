@@ -3,9 +3,11 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, params};
 use std::{
     fs,
-    os::unix::fs::DirBuilderExt,
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
 };
+
+pub const HISTORY_ROW_LIMIT: i64 = 10_000;
 
 pub fn root() -> Result<PathBuf> {
     let dir = dirs::state_dir()
@@ -15,21 +17,41 @@ pub fn root() -> Result<PathBuf> {
         .recursive(true)
         .mode(0o700)
         .create(&dir)?;
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
     Ok(dir)
 }
 pub fn open() -> Result<Connection> {
-    let db = Connection::open(root()?.join("history.sqlite3"))?;
+    let path = root()?.join("history.sqlite3");
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+    {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e.into()),
+    }
+    let db = Connection::open(&path)?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
     db.busy_timeout(std::time::Duration::from_secs(3))?;
     db.execute_batch("PRAGMA secure_delete=ON;
     CREATE TABLE IF NOT EXISTS rules(id INTEGER PRIMARY KEY AUTOINCREMENT, command TEXT UNIQUE, project TEXT, ask INTEGER);
     CREATE TABLE IF NOT EXISTS log(id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER DEFAULT(unixepoch()), label TEXT, status TEXT, rule INTEGER);
-    CREATE INDEX IF NOT EXISTS by_time ON log(ts);")?;
+    CREATE INDEX IF NOT EXISTS by_time ON log(ts);
+    CREATE INDEX IF NOT EXISTS activity_order ON log((status='Pending') DESC,id DESC);
+    CREATE INDEX IF NOT EXISTS in_flight ON log(ts) WHERE status IN ('Pending','Approved','Running');
+    CREATE TRIGGER IF NOT EXISTS cap_log AFTER INSERT ON log BEGIN
+        DELETE FROM log WHERE id <= NEW.id-10000 AND status NOT IN ('Pending','Approved','Running');
+    END;")?;
     prune(&db)?;
     Ok(db)
 }
 pub fn prune(db: &Connection) -> Result<()> {
     db.execute_batch("DELETE FROM log WHERE ts <= unixepoch()-28800;
-        UPDATE log SET status='Expired' WHERE status IN ('Pending','Approved','Running') AND ts < unixepoch()-100;")?;
+        UPDATE log SET status='Expired' WHERE status IN ('Pending','Approved','Running') AND ts < unixepoch()-100;
+        DELETE FROM log WHERE id <= (SELECT coalesce(max(id),0)-10000 FROM log)
+            AND status NOT IN ('Pending','Approved','Running');")?;
     Ok(())
 }
 #[derive(Clone, Debug)]
@@ -47,7 +69,6 @@ impl Rule {
             exe.is_absolute() && exe.is_file(),
             "Use an absolute executable path"
         );
-        use std::os::unix::fs::PermissionsExt;
         ensure!(
             exe.metadata()?.permissions().mode() & 0o111 != 0,
             "File is not executable"
@@ -85,7 +106,10 @@ impl Rule {
         }
         for (expected, actual) in words.iter_mut().zip(&req.argv).skip(1) {
             if expected == "{n}" {
-                if !actual.bytes().all(|c| c.is_ascii_digit()) || actual.parse::<u32>().ok()? == 0 {
+                if actual.len() > 10
+                    || !actual.bytes().all(|c| c.is_ascii_digit())
+                    || actual.parse::<u32>().ok()? == 0
+                {
                     return None;
                 }
                 expected.clone_from(actual);
@@ -117,6 +141,15 @@ pub struct Entry {
     pub label: String,
     pub status: String,
 }
+pub fn decide(db: &Connection, id: i64, yes: bool) -> Result<()> {
+    let changed = db.execute(
+        "UPDATE log SET status=? WHERE id=? AND status='Pending' AND ts > unixepoch()-60",
+        params![if yes { "Approved" } else { "Denied" }, id],
+    )?;
+    ensure!(changed == 1, "Request expired or already handled");
+    Ok(())
+}
+
 pub fn history(db: &Connection) -> Result<Vec<Entry>> {
     let mut stmt=db.prepare("SELECT id,time(ts,'unixepoch','localtime'),label,status FROM log ORDER BY status='Pending' DESC,id DESC LIMIT 300")?;
     Ok(stmt
@@ -138,7 +171,7 @@ pub fn latest_pending() -> Result<i64> {
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     )?;
     Ok(db.query_row(
-        "SELECT coalesce(max(id),0) FROM log WHERE status='Pending' AND ts > unixepoch()-60",
+        "SELECT coalesce(max(id),0) FROM log WHERE (status='Pending')=1 AND ts > unixepoch()-60",
         [],
         |row| row.get(0),
     )?)
@@ -161,7 +194,15 @@ mod tests {
             argv: shell_words::split("gh pr view 45 --repo org/name").unwrap(),
         };
         assert_eq!(r.resolve(&req).unwrap()[3], "45");
-        for bad in ["-1", "0", "12;id", "--help", "1 2", "4294967296"] {
+        for bad in [
+            "-1",
+            "0",
+            "12;id",
+            "--help",
+            "1 2",
+            "4294967296",
+            "00000000001",
+        ] {
             req.argv[3] = bad.into();
             assert!(r.resolve(&req).is_none())
         }
