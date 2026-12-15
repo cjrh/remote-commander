@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Remote Commander
+Comment=Manage access to host commands
+Exec=remote-commander
+Icon=remote-commander
+Terminal=false
+Categories=Utility;
+# Must equal the application_id set in src/main.rs.
+StartupWMClass=remote-commander

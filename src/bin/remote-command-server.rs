@@ -1,0 +1,191 @@
+use anyhow::{Context, Result, ensure};
+use nix::{
+    sys::signal::{Signal, killpg},
+    unistd::{Pid, getuid},
+};
+use remote_commander::*;
+use rusqlite::params;
+use std::{
+    os::{fd::FromRawFd, unix::process::ExitStatusExt},
+    path::Component,
+    process::Stdio,
+    sync::Arc,
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt},
+    net::{UnixListener, UnixStream},
+    sync::Semaphore,
+    time::{sleep, timeout},
+};
+
+#[tokio::main(worker_threads = 4)]
+async fn main() -> Result<()> {
+    ensure!(
+        std::env::var("LISTEN_PID").ok() == Some(std::process::id().to_string())
+            && std::env::var("LISTEN_FDS").as_deref() == Ok("1"),
+        "Start via remote-commander.socket"
+    );
+    // systemd hands ownership of its one listening socket to this process at fd 3.
+    let listener = unsafe { std::os::unix::net::UnixListener::from_raw_fd(3) };
+    listener.set_nonblocking(true)?;
+    let listener = UnixListener::from_std(listener)?;
+    let db = store::open()?;
+    db.execute(
+        "UPDATE log SET status='Interrupted' WHERE status IN ('Running','Approved','Pending')",
+        [],
+    )?;
+    drop(db);
+    let limit = Arc::new(Semaphore::new(8));
+    let mut timer = tokio::time::interval(Duration::from_secs(60));
+    loop {
+        tokio::select! {
+            _=timer.tick()=>{store::open()?;}
+            conn=listener.accept()=>{
+                let (mut io,_)=conn?;
+                if io.peer_cred()?.uid()!=getuid().as_raw(){continue}
+                let Ok(permit)=limit.clone().try_acquire_owned() else {continue};
+                tokio::spawn(async move{
+                    let _permit=permit;
+                    let reply=match timeout(Duration::from_secs(3),receive::<Request>(&mut io,REQUEST_LIMIT)).await {
+                        Ok(Ok(req))=>handle(req,&mut io).await.unwrap_or_else(|e|{eprintln!("Request failed: {e}");Reply::error(125,"broker failed")}),
+                        _=>Reply::error(125,"invalid request")
+                    };
+                    let _=timeout(Duration::from_secs(5),send(&mut io,&reply,RESPONSE_LIMIT)).await;
+                });
+            }
+        }
+    }
+}
+
+async fn handle(req: Request, io: &mut UnixStream) -> Result<Reply> {
+    let mut db = store::open()?;
+    let valid = req.version == 1
+        && req.directory.is_absolute()
+        && !req
+            .directory
+            .components()
+            .any(|c| c == Component::ParentDir);
+    let selected = store::rules(&db)?
+        .into_iter()
+        .find_map(|r| r.resolve(&req).map(|w| (r, w)));
+    let Some((rule, words)) = selected.filter(|_| valid) else {
+        db.execute(
+            "INSERT INTO log(label,status) VALUES('Unmatched request','Denied')",
+            [],
+        )?;
+        return Ok(Reply::error(126, "no matching permission"));
+    };
+    let label = shell_words::join(&words);
+    db.execute(
+        "INSERT INTO log(label,status,rule) VALUES(?,?,?)",
+        params![label, if rule.ask { "Pending" } else { "Running" }, rule.id],
+    )?;
+    let id = db.last_insert_rowid();
+    if rule.ask {
+        let mut buf = [0];
+        let pending = &mut db;
+        let decision = timeout(Duration::from_secs(60), async move {
+            loop {
+                tokio::select! {
+                    _=io.read(&mut buf)=>return Ok::<_,anyhow::Error>("Disconnected".to_string()),
+                    _=sleep(Duration::from_millis(250))=>{}
+                }
+                let status: String =
+                    pending.query_row("SELECT status FROM log WHERE id=?", [id], |r| r.get(0))?;
+                if status != "Pending" {
+                    return Ok(status);
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| Ok("Expired".into()))?;
+        if decision != "Approved" {
+            db.execute("UPDATE log SET status=? WHERE id=?", params![decision, id])?;
+            return Ok(Reply::error(126, "approval denied or expired"));
+        }
+        let current = store::rules(&db)?
+            .into_iter()
+            .any(|r| r.id == rule.id && r.resolve(&req) == Some(words.clone()));
+        if !current {
+            db.execute("UPDATE log SET status='Revoked' WHERE id=?", [id])?;
+            return Ok(Reply::error(126, "permission revoked"));
+        }
+        db.execute("UPDATE log SET status='Running' WHERE id=?", [id])?;
+    }
+    let reply = execute(&words).await.unwrap_or_else(|e| {
+        eprintln!("Invocation {id}: {e}");
+        Reply::error(125, "command failed to start or exceeded output limit")
+    });
+    db.execute(
+        "UPDATE log SET status=? WHERE id=?",
+        params![format!("Exit {}", reply.code), id],
+    )?;
+    Ok(reply)
+}
+
+async fn bounded(reader: impl AsyncRead + Unpin) -> Result<Vec<u8>> {
+    let mut data = vec![];
+    reader
+        .take(OUTPUT_LIMIT as u64 + 1)
+        .read_to_end(&mut data)
+        .await?;
+    ensure!(data.len() <= OUTPUT_LIMIT, "output too large");
+    Ok(data)
+}
+async fn execute(words: &[String]) -> Result<Reply> {
+    // Ignore caller environment, stdin and working tree, including repository-local helpers.
+    let mut cmd = tokio::process::Command::new(&words[0]);
+    cmd.args(&words[1..])
+        .current_dir("/")
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("GH_PROMPT_DISABLED", "1")
+        .env("GH_NO_UPDATE_NOTIFIER", "1")
+        .env("GH_PAGER", "cat")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("NO_COLOR", "1");
+    for key in [
+        "HOME",
+        "USER",
+        "LANG",
+        "XDG_CONFIG_HOME",
+        "XDG_RUNTIME_DIR",
+        "XDG_DATA_HOME",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "GH_CONFIG_DIR",
+        "SSH_AUTH_SOCK",
+    ] {
+        if let Some(value) = std::env::var_os(key) {
+            cmd.env(key, value);
+        }
+    }
+    let mut child = cmd
+        .process_group(0)
+        .kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let pid = Pid::from_raw(child.id().context("missing pid")? as i32);
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let result = timeout(Duration::from_secs(30), async {
+        let (stdout, stderr) = tokio::try_join!(bounded(stdout), bounded(stderr))?;
+        let status = child.wait().await?;
+        Ok::<_, anyhow::Error>(Reply {
+            stdout,
+            stderr,
+            code: status
+                .code()
+                .unwrap_or_else(|| 128 + status.signal().unwrap_or(0)),
+        })
+    })
+    .await;
+    if matches!(result, Ok(Ok(_))) {
+        return result.unwrap();
+    }
+    let _ = killpg(pid, Signal::SIGKILL);
+    let _ = child.wait().await;
+    result.unwrap_or_else(|_| Ok(Reply::error(124, "command timed out")))
+}

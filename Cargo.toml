@@ -1,0 +1,42 @@
+[package]
+name = "remote-commander"
+version = "0.1.0"
+edition = "2024"
+# A personal GUI binary, never published to crates.io.
+publish = false
+default-run = "remote-commander"
+
+[dependencies]
+# Renderer: wgpu (GPU) only. tiny-skia (the CPU renderer) is deliberately NOT
+# enabled — iced would fall back to it silently, turning a GPU init failure into
+# mysterious sluggishness instead of a clear error. See SKILL.md.
+# Trim "x11"/"wayland" to match your target platforms.
+iced = { version = "0.14", default-features = false, features = [
+    "wgpu",        # GPU renderer. The big performance lever — keep this.
+    "crisp",       # snaps drawing to the pixel grid; sharper text and borders.
+    "tokio",       # executor. Needed for tokio::task::spawn_blocking, channels, time.
+    "web-colors",  # sRGB colour maths, so hex values match a browser/designer.
+    "x11",
+    "wayland",
+] }
+# Local sibling checkout. If you don't have iced-themer checked out next door,
+# swap this line for the git form:
+#   iced-themer = { git = "https://github.com/cjrh/iced-themer" }
+iced-themer = { path = "../iced-themer" }
+ksni = "0.3"
+tokio = { version = "1", features = ["macros", "sync", "process", "io-util", "net", "time", "rt-multi-thread"] }
+zbus = { version = "5", default-features = false, features = ["tokio"] }
+anyhow = "1"
+shell-words = "1"
+serde = {version = "1", features = ["derive"]}
+serde_json = "1"
+dirs = "6"
+rusqlite = {version = "0.41", features = ["bundled"]}
+tempfile = "3"
+nix = {version="0.30", features=["user","signal"]}
+
+[profile.dev]
+debug = 0
+
+[profile.dev.package."*"]
+opt-level = 2

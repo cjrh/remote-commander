@@ -1,0 +1,12 @@
+[Unit]
+Description=Remote Commander command broker
+Requires=remote-commander.socket
+After=remote-commander.socket
+
+[Service]
+ExecStart=%h/.local/bin/remote-command-server
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+KillMode=control-group
+TimeoutStopSec=5

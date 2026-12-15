@@ -1,0 +1,11 @@
+[Unit]
+Description=Remote Commander local command socket
+
+[Socket]
+ListenStream=%t/remote-commander/control.sock
+SocketMode=0600
+DirectoryMode=0700
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

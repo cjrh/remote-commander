@@ -1,0 +1,442 @@
+mod desktop;
+mod manage;
+use remote_commander::store;
+mod tray;
+mod zoom;
+
+use iced::widget::{button, checkbox, column, container, row, scrollable, space, text, text_input};
+use iced::{
+    Alignment::Center, Color, Element, Font, Length::Fill, Size, Subscription, Task, window,
+};
+use iced_themer::{ThemeConfig, Themed};
+use manage::{Action, Snapshot};
+use std::{sync::Arc, time::Duration};
+
+fn main() -> iced::Result {
+    if std::env::var_os("WGPU_POWER_PREF").is_none() {
+        // SAFETY: single threaded before the GUI runtime starts.
+        unsafe { std::env::set_var("WGPU_POWER_PREF", "low") }
+    }
+    desktop::integrate();
+    let config = Arc::new(
+        include_str!("../theme.toml")
+            .parse::<ThemeConfig>()
+            .expect("embedded theme"),
+    );
+    let font = config.font();
+    let theme = config.clone();
+    let app = iced::daemon(move || boot(config.clone()), update, view)
+        .title("Remote Commander")
+        .theme(move |_: &State, _| theme.theme())
+        .scale_factor(|state: &State, _| state.zoom.scale_factor())
+        .subscription(subscription);
+    if let Some(font) = font {
+        app.default_font(font).run()
+    } else {
+        app.run()
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Page {
+    Activity,
+    Permissions,
+    Setup,
+}
+struct State {
+    theme: Arc<ThemeConfig>,
+    window: Option<window::Id>,
+    tray: bool,
+    zoom: zoom::Zoom,
+    page: Page,
+    snapshot: Option<Snapshot>,
+    busy: bool,
+    last_pending: i64,
+    notice: String,
+    error: bool,
+    command: String,
+    project: String,
+    ask: bool,
+    filter: String,
+}
+#[derive(Debug, Clone)]
+enum Msg {
+    Zoom(zoom::Action),
+    Tray(tray::Event),
+    Close(window::Id),
+    Page(Page),
+    Run(Action),
+    CheckQueue,
+    Pending(i64),
+    Done(Result<Snapshot, String>),
+    Command(String),
+    Project(String),
+    Ask(bool),
+    Filter(String),
+}
+fn boot(theme: Arc<ThemeConfig>) -> (State, Task<Msg>) {
+    let mut s = State {
+        theme,
+        window: None,
+        tray: false,
+        zoom: Default::default(),
+        page: Page::Activity,
+        snapshot: None,
+        busy: false,
+        last_pending: 0,
+        notice: String::new(),
+        error: false,
+        command: String::new(),
+        project: String::new(),
+        ask: true,
+        filter: String::new(),
+    };
+    let open = open_window(&mut s);
+    (s, open)
+}
+fn open_window(s: &mut State) -> Task<Msg> {
+    if let Some(id) = s.window {
+        return window::minimize(id, false).chain(window::gain_focus(id));
+    }
+    let (id, open) = window::open(window::Settings {
+        size: Size::new(970., 730.),
+        min_size: Some(Size::new(760., 510.)),
+        icon: window::icon::from_rgba(include_bytes!("../packaging/icon.rgba").to_vec(), 256, 256)
+            .ok(),
+        exit_on_close_request: false,
+        platform_specific: window::settings::PlatformSpecific {
+            application_id: "remote-commander".into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    s.window = Some(id);
+    Task::batch([open.discard(), update(s, Msg::Run(Action::Poll))])
+}
+fn subscription(s: &State) -> Subscription<Msg> {
+    Subscription::batch([
+        Subscription::run(tray::events).map(Msg::Tray),
+        window::close_requests().map(Msg::Close),
+        if s.window.is_some() {
+            iced::time::every(Duration::from_secs(2)).map(|_| Msg::Run(Action::Poll))
+        } else {
+            iced::time::every(Duration::from_secs(2)).map(|_| Msg::CheckQueue)
+        },
+        iced::event::listen_with(|e, _, _| match e {
+            iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key, modifiers, .. }) => {
+                zoom::shortcut(&key, modifiers).map(Msg::Zoom)
+            }
+            _ => None,
+        }),
+    ])
+}
+fn update(s: &mut State, msg: Msg) -> Task<Msg> {
+    match msg {
+        Msg::Close(id) => {
+            if !s.tray {
+                return iced::exit();
+            }
+            s.window = None;
+            return window::close(id);
+        }
+        Msg::Tray(tray::Event::Availability(on)) => {
+            s.tray = on;
+            if !on && s.window.is_none() {
+                return open_window(s);
+            }
+        }
+        Msg::Tray(tray::Event::Open) => return open_window(s),
+        Msg::Tray(tray::Event::Quit) => return iced::exit(),
+        Msg::Zoom(z) => s.zoom.apply(z),
+        Msg::Page(p) => {
+            s.page = p;
+            s.notice.clear();
+        }
+        Msg::Command(v) => s.command = v,
+        Msg::Project(v) => s.project = v,
+        Msg::Ask(v) => s.ask = v,
+        Msg::Filter(v) => s.filter = v,
+        Msg::CheckQueue => {
+            return Task::perform(
+                async {
+                    tokio::task::spawn_blocking(store::latest_pending)
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .unwrap_or_default()
+                },
+                Msg::Pending,
+            );
+        }
+        Msg::Pending(id) => {
+            if id > s.last_pending && s.window.is_none() {
+                s.last_pending = id;
+                s.page = Page::Activity;
+                return open_window(s);
+            }
+        }
+        Msg::Run(action) => {
+            if s.busy {
+                return Task::none();
+            }
+            s.busy = true;
+            return Task::perform(
+                async move {
+                    tokio::task::spawn_blocking(move || manage::perform(action))
+                        .await
+                        .map_err(|e| e.to_string())?
+                        .map_err(|e| format!("{e:#}"))
+                },
+                Msg::Done,
+            );
+        }
+        Msg::Done(Ok(mut snap)) => {
+            s.busy = false;
+            if s.snapshot.is_none() && !snap.installed {
+                s.page = Page::Setup
+            }
+            if let Some(note) = snap.notice.take() {
+                s.notice = note;
+                s.error = false;
+            }
+            if s.window.is_some() {
+                for entry in &snap.history {
+                    if entry.status == "Pending" {
+                        s.last_pending = s.last_pending.max(entry.id);
+                    }
+                }
+            }
+            s.snapshot = Some(snap);
+        }
+        Msg::Done(Err(e)) => {
+            s.busy = false;
+            s.error = true;
+            s.notice = e
+        }
+    }
+    Task::none()
+}
+fn action(label: &str, enabled: bool, op: Action) -> Element<'_, Msg> {
+    button(text(label).size(15))
+        .padding([9, 16])
+        .on_press_maybe(enabled.then_some(Msg::Run(op)))
+        .into()
+}
+fn view(s: &State, _: window::Id) -> Element<'_, Msg> {
+    let p = s.theme.theme().palette();
+    let muted = Color { a: 0.68, ..p.text };
+    let snap = s.snapshot.as_ref();
+    let installed = snap.is_some_and(|v| v.installed);
+    let active = snap.is_some_and(|v| v.active);
+    let status = match (snap, installed, active) {
+        (None, _, _) => "Checking…",
+        (_, false, _) => "Not installed",
+        (_, _, true) => "Listening",
+        _ => "Stopped",
+    };
+    let pending = snap.map_or(0, |v| {
+        v.history.iter().filter(|e| e.status == "Pending").count()
+    });
+    let control = if installed {
+        if active {
+            action("Stop server", !s.busy, Action::Stop)
+        } else {
+            action("Start server", !s.busy, Action::Start)
+        }
+    } else {
+        button("Set up server")
+            .on_press(Msg::Page(Page::Setup))
+            .padding([9, 16])
+            .into()
+    };
+    let header = row![
+        column![
+            text("Remote Commander").size(29),
+            text("Local command broker").size(15).color(muted)
+        ]
+        .spacing(3),
+        space::horizontal(),
+        text(status).color(if active { p.success } else { p.warning }),
+        control
+    ]
+    .align_y(Center)
+    .spacing(20);
+    let mut tabs = row![].spacing(8);
+    for (page, name) in [
+        (
+            Page::Activity,
+            if pending > 0 {
+                format!("Activity  ({pending})")
+            } else {
+                "Activity".into()
+            },
+        ),
+        (Page::Permissions, "Permissions".into()),
+        (Page::Setup, "Setup".into()),
+    ] {
+        tabs = tabs.push(
+            button(text(name))
+                .padding([9, 18])
+                .style(if page == s.page {
+                    button::primary
+                } else {
+                    button::text
+                })
+                .on_press(Msg::Page(page)),
+        );
+    }
+    let mut root = column![header, tabs].spacing(20);
+    if !s.notice.is_empty() {
+        root = root.push(
+            text(&s.notice)
+                .color(if s.error { p.danger } else { p.success })
+                .size(15),
+        )
+    }
+    let mut content = column![].spacing(16);
+    match s.page {
+        Page::Setup => {
+            let label = if installed {
+                "Update server and client"
+            } else {
+                "Install server and client"
+            };
+            content = content
+                .push(text("Server & client").size(22))
+                .push(text(concat!("Install both executables in ~/.local/bin and their systemd user units. ",
+                    "Updating replaces the files and restarts a running broker.")))
+                .push(action(label, !s.busy, Action::Install))
+                .push(text("Connection").size(19))
+                .push(text(remote_commander::socket().display().to_string()).font(Font::MONOSPACE).size(14).color(p.primary))
+                .push(text("The server runs independently of this window until you stop it or end your user session."))
+                .push(text("First request").size(19))
+                .push(text("Save a permission, then call remote-command from your terminal. Unmatched requests are denied."))
+                .push(button("Configure permissions").on_press(Msg::Page(Page::Permissions)).padding(10));
+        }
+        Page::Permissions => {
+            let rule = store::Rule {
+                id: 0,
+                command: s.command.clone(),
+                project: s.project.clone(),
+                ask: s.ask,
+            };
+            let save = action(
+                "Save permission",
+                !s.busy && !s.command.is_empty(),
+                Action::Save(rule),
+            );
+            let hints = "Use an absolute executable path and exact arguments. {n} matches a positive number. Commands run from / with host access. Never allow commands that print credentials.";
+            let command = text_input("/usr/bin/gh pr view {n} --repo owner/repo", &s.command)
+                .on_input(Msg::Command)
+                .padding(10);
+            let project = text_input(
+                "Optional project path (client-reported, unverified)",
+                &s.project,
+            )
+            .on_input(Msg::Project)
+            .padding(10);
+            let ask = checkbox(s.ask).label("Ask every time").on_toggle(Msg::Ask);
+            content = content
+                .push(text("Allow a command").size(22))
+                .push(text(hints).size(15).color(muted))
+                .push(command)
+                .push(project)
+                .push(row![ask, space::horizontal(), save].align_y(Center))
+                .push(text("Saved permissions").size(19));
+            if let Some(data) = snap {
+                if data.rules.is_empty() {
+                    content = content.push(text("No commands are allowed yet.").color(muted))
+                }
+                for r in &data.rules {
+                    content = content.push(
+                        row![
+                            text(if r.ask { "ASK" } else { "ALLOW" })
+                                .size(13)
+                                .color(if r.ask { p.warning } else { p.success })
+                                .width(65),
+                            column![
+                                text(&r.command).font(Font::MONOSPACE).size(14),
+                                text(if r.project.is_empty() {
+                                    "All projects"
+                                } else {
+                                    &r.project
+                                })
+                                .size(13)
+                                .color(muted)
+                            ]
+                            .spacing(4)
+                            .width(Fill),
+                            action("Remove", !s.busy, Action::Delete(r.id))
+                        ]
+                        .align_y(Center)
+                        .spacing(10),
+                    )
+                }
+            }
+        }
+        Page::Activity => {
+            let filter = text_input("Filter activity", &s.filter)
+                .on_input(Msg::Filter)
+                .width(240)
+                .padding(8);
+            let note = "Newest 300 requests  /  Approvals expire after 60 seconds  /  Command output is never logged";
+            content = content
+                .push(
+                    row![text("Last 8 hours").size(22), space::horizontal(), filter]
+                        .align_y(Center),
+                )
+                .push(text(note).size(14).color(muted));
+            let mut shown = 0;
+            if let Some(data) = snap {
+                for e in &data.history {
+                    if e.status != "Pending"
+                        && !format!("{} {}", e.label, e.status)
+                            .to_lowercase()
+                            .contains(&s.filter.to_lowercase())
+                    {
+                        continue;
+                    }
+                    shown += 1;
+                    let mut line = row![
+                        text(&e.time).size(14).font(Font::MONOSPACE).color(muted),
+                        text(&e.label).size(15).font(Font::MONOSPACE).width(Fill)
+                    ]
+                    .align_y(Center)
+                    .spacing(16);
+                    if e.status == "Pending" {
+                        line = line
+                            .push(action("Deny", !s.busy, Action::Decide(e.id, false)))
+                            .push(action("Allow once", !s.busy, Action::Decide(e.id, true)));
+                    } else {
+                        line = line.push(text(&e.status).size(15).color(match e.status.as_str() {
+                            "Exit 0" => p.success,
+                            "Running" | "Approved" => p.primary,
+                            _ => p.danger,
+                        }));
+                    }
+                    content = content.push(line);
+                }
+            }
+            if shown == 0 {
+                content = content.push(
+                    container(
+                        text(if s.filter.is_empty() {
+                            "No recent requests"
+                        } else {
+                            "No matches"
+                        })
+                        .color(muted),
+                    )
+                    .center_x(Fill)
+                    .padding(48),
+                )
+            }
+        }
+    }
+    root = root.push(
+        container(scrollable(content.padding(20)))
+            .themed(s.theme.container())
+            .width(Fill)
+            .height(Fill),
+    );
+    container(root).padding(26).width(Fill).height(Fill).into()
+}
