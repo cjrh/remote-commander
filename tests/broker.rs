@@ -1,4 +1,4 @@
-use remote_commander::store::{HISTORY_ROW_LIMIT, Rule, history, prune};
+use remote_commander::store::{Denial, HISTORY_ROW_LIMIT, Rule, history, prune};
 use rusqlite::Connection;
 use std::{
     fs,
@@ -148,7 +148,25 @@ fn live_client_server() {
         b"two words$HOME"
     );
     assert_eq!(run(&["/usr/bin/printf", "hello"]).status.code(), Some(126));
+    Denial::save(&db, "echo auth status *").unwrap();
     save("echo", false);
+    for args in [
+        vec!["echo", "auth", "status"],
+        vec!["echo", "auth", "status", "one", "two"],
+    ] {
+        let out = run(&args);
+        assert_eq!(out.status.code(), Some(126));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("blocked by deny rule"));
+        assert!(out.stdout.is_empty());
+    }
+    assert!(run(&["echo", "auth status"]).status.success());
+    assert!(run(&["echo", "auth", "status-other"]).status.success());
+    Denial::save(&db, "echo exact").unwrap();
+    assert_eq!(run(&["echo", "exact"]).status.code(), Some(126));
+    assert!(run(&["echo", "exact", "more"]).status.success());
+    assert!(Denial::save(&db, "echo * more").is_err());
+    Denial::save(&db, "pw? blocked *").unwrap();
+    assert_eq!(run(&["pwd", "blocked"]).status.code(), Some(126));
     assert_eq!(run(&["echo", "one", "two"]).stdout, b"one two\n");
     assert_eq!(run(&["echo"]).stdout, b"\n");
     save("future-*", false);
@@ -178,6 +196,18 @@ fn live_client_server() {
         )
         .unwrap()
     });
+    Denial::save(&db, "pwd").unwrap();
+    db.execute(
+        "UPDATE log SET status='Approved' WHERE status='Pending'",
+        [],
+    )
+    .unwrap();
+    assert_eq!(client.wait().unwrap().code(), Some(126));
+    assert_eq!(history(&db, "").unwrap()[0].status, "Revoked");
+    db.execute("DELETE FROM denials WHERE pattern='pwd'", [])
+        .unwrap();
+    let mut client = cli(root).arg("pwd").spawn().unwrap();
+    wait_for(|| history(&db, "").unwrap()[0].status == "Pending");
     db.execute_batch(
         "BEGIN IMMEDIATE;
         DELETE FROM rules WHERE command='pwd';
@@ -196,6 +226,45 @@ fn live_client_server() {
         "Revoked"
     );
 
+    // Review persists the exact linked rule and approves the current call.
+    use remote_commander::store::{Decision, decide, rules, toggle_approval};
+    save("tru?", true);
+    let mut manager = Connection::open(&db_path).unwrap();
+    let mut client = cli(root).args(["true", "first"]).spawn().unwrap();
+    wait_for(|| {
+        history(&db, "")
+            .unwrap()
+            .first()
+            .is_some_and(|e| e.status == "Pending")
+    });
+    let entry = history(&db, "").unwrap().remove(0);
+    let rule = rules(&manager)
+        .unwrap()
+        .into_iter()
+        .find(|r| r.command == "tru?")
+        .unwrap();
+    assert_eq!(entry.rule, Some(rule.id));
+    let mut stale = rule.clone();
+    stale.project.clear();
+    assert!(decide(&mut manager, entry.id, Decision::Always(stale)).is_err());
+    assert_eq!(history(&db, "").unwrap()[0].status, "Pending");
+    decide(&mut manager, entry.id, Decision::Always(rule.clone())).unwrap();
+    assert!(client.wait().unwrap().success());
+    drop(manager);
+    let saved = rules(&db)
+        .unwrap()
+        .into_iter()
+        .find(|r| r.id == rule.id)
+        .unwrap();
+    assert!(!saved.ask);
+    assert_eq!(saved.project, rule.project);
+    assert_eq!(saved.command, rule.command);
+    assert!(run(&["true", "second"]).status.success());
+    toggle_approval(&db, &saved).unwrap();
+    let mut manager = Connection::open(&db_path).unwrap();
+    assert!(decide(&mut manager, entry.id, Decision::Always(rule.clone())).is_err());
+    assert!(rules(&db).unwrap().iter().any(|r| r.id == rule.id && r.ask));
+
     // An older pending request stays visible even across a full page of history.
     db.execute(
         "INSERT INTO log(label,status) VALUES('waiting','Pending')",
@@ -204,15 +273,28 @@ fn live_client_server() {
     .unwrap();
     let pending = db.last_insert_rowid();
     db.execute_batch(
+        "INSERT INTO log(label,status) VALUES('Older 100%_match','Exit 77');
+        INSERT INTO log(ts,label,status) VALUES(unixepoch()-28801,'Expired 100%_match','Exit 77');",
+    )
+    .unwrap();
+    db.execute_batch(
         "WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<350)
         INSERT INTO log(label,status) SELECT 'finished','Exit 0' FROM seq;",
     )
     .unwrap();
-    let entries = history(&db).unwrap();
-    assert_eq!(entries.len(), 300);
+    let entries = history(&db, "").unwrap();
+    assert_eq!(entries.len(), 50);
     assert_eq!(entries[0].id, pending);
     assert_eq!(entries[1].id, db.last_insert_rowid());
-    assert_eq!(entries[299].id, db.last_insert_rowid() - 298);
+    assert_eq!(entries[49].id, db.last_insert_rowid() - 48);
+    assert_eq!(history(&db, "finished").unwrap().len(), 50);
+    for query in ["100%_MATCH", "exit 77"] {
+        let matches = history(&db, query).unwrap();
+        assert_eq!(matches.len(), 2);
+        assert_eq!(matches[0].id, pending);
+        assert_eq!(matches[1].label, "Older 100%_match");
+    }
+    assert_eq!(history(&db, "unrelated query").unwrap().len(), 1);
 
     db.execute_batch(
         "WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<10100)

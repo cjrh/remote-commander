@@ -1,11 +1,11 @@
 mod desktop;
 mod manage;
-use remote_commander::store;
+use remote_commander::store::{self, Decision};
 mod tray;
 mod zoom;
 
 use iced::widget::{
-    button, checkbox, column, container, row, scrollable, space, stack, svg, text, text_input,
+    button, column, container, radio, row, scrollable, space, stack, svg, text, text_input,
 };
 use iced::{
     Alignment::Center, Color, Element, Font, Length::Fill, Size, Subscription, Task, window,
@@ -77,10 +77,19 @@ impl Requests {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Mode {
+    Ask,
+    Allow,
+    Deny,
+}
+
 struct State {
     theme: Arc<ThemeConfig>,
     pattern: svg::Handle,
     window: Option<window::Id>,
+    focused: bool,
+    window_size: Size,
     tray: bool,
     zoom: zoom::Zoom,
     page: Page,
@@ -92,7 +101,7 @@ struct State {
     error: bool,
     command: String,
     project: String,
-    ask: bool,
+    mode: Mode,
     filter: String,
 }
 #[derive(Debug, Clone)]
@@ -100,6 +109,8 @@ enum Msg {
     Zoom(zoom::Action),
     Tray(tray::Event),
     Close(window::Id),
+    Focus(window::Id, bool),
+    Resize(window::Id, Size),
     Page(Page),
     Review(Option<i64>),
     Run(Action),
@@ -111,14 +122,17 @@ enum Msg {
     },
     Command(String),
     Project(String),
-    Ask(bool),
+    Mode(Mode),
     Filter(String),
+    Search(String),
 }
 fn boot(theme: Arc<ThemeConfig>) -> (State, Task<Msg>) {
     let mut s = State {
         theme,
         pattern: svg::Handle::from_memory(include_bytes!("../packaging/fractal.svg").as_slice()),
         window: None,
+        focused: false,
+        window_size: Size::new(970., 730.),
         tray: false,
         zoom: Default::default(),
         page: Page::Activity,
@@ -130,7 +144,7 @@ fn boot(theme: Arc<ThemeConfig>) -> (State, Task<Msg>) {
         error: false,
         command: String::new(),
         project: String::new(),
-        ask: true,
+        mode: Mode::Ask,
         filter: String::new(),
     };
     let open = open_window(&mut s);
@@ -140,8 +154,13 @@ fn open_window(s: &mut State) -> Task<Msg> {
     if let Some(id) = s.window {
         return window::minimize(id, false).chain(window::gain_focus(id));
     }
+    let open = create_window(s);
+    Task::batch([open, update(s, Msg::Run(Action::Poll))])
+}
+
+fn create_window(s: &mut State) -> Task<Msg> {
     let (id, open) = window::open(window::Settings {
-        size: Size::new(970., 730.),
+        size: s.window_size,
         min_size: Some(Size::new(760., 510.)),
         icon: window::icon::from_rgba(include_bytes!("../packaging/icon.rgba").to_vec(), 256, 256)
             .ok(),
@@ -153,7 +172,46 @@ fn open_window(s: &mut State) -> Task<Msg> {
         ..Default::default()
     });
     s.window = Some(id);
-    Task::batch([open.discard(), update(s, Msg::Run(Action::Poll))])
+    s.focused = false;
+    open.discard()
+}
+
+// Each request can surface the window once, even if the user hides it again.
+fn show_pending(s: &mut State, newest: i64) -> Task<Msg> {
+    if newest <= s.last_pending {
+        return Task::none();
+    }
+    s.last_pending = newest;
+    if s.focused {
+        return Task::none();
+    }
+    s.page = Page::Activity;
+    let Some(id) = s.window else {
+        return open_window(s);
+    };
+    if !s.snapshot.as_ref().is_some_and(|data| {
+        data.history
+            .iter()
+            .any(|e| Some(e.id) == s.review && e.status == "Pending")
+    }) {
+        s.review = None;
+    }
+    // Wayland ignores both unminimize and focus_window. Map a new surface
+    // before retiring the old one, keeping the form and review in State.
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        return create_window(s).chain(window::close(id));
+    }
+    let raise = open_window(s).chain(window::request_user_attention(
+        id,
+        Some(window::UserAttention::Informational),
+    ));
+    if s.review.is_some() {
+        return raise;
+    }
+    raise.chain(iced::widget::operation::snap_to(
+        "page",
+        iced::widget::operation::RelativeOffset::START,
+    ))
 }
 fn subscription(s: &State) -> Subscription<Msg> {
     Subscription::batch([
@@ -164,7 +222,10 @@ fn subscription(s: &State) -> Subscription<Msg> {
         } else {
             iced::time::every(Duration::from_secs(2)).map(|_| Msg::CheckQueue)
         },
-        iced::event::listen_with(|e, _, _| match e {
+        iced::event::listen_with(|e, _, id| match e {
+            iced::Event::Window(window::Event::Focused) => Some(Msg::Focus(id, true)),
+            iced::Event::Window(window::Event::Unfocused) => Some(Msg::Focus(id, false)),
+            iced::Event::Window(window::Event::Resized(size)) => Some(Msg::Resize(id, size)),
             iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key, modifiers, .. }) => {
                 zoom::shortcut(&key, modifiers).map(Msg::Zoom)
             }
@@ -174,7 +235,21 @@ fn subscription(s: &State) -> Subscription<Msg> {
 }
 fn update(s: &mut State, msg: Msg) -> Task<Msg> {
     match msg {
+        Msg::Focus(id, focused) => {
+            if s.window == Some(id) {
+                s.focused = focused;
+            }
+        }
+        Msg::Resize(id, size) => {
+            if s.window == Some(id) && size.width > 0. && size.height > 0. {
+                s.window_size = size;
+            }
+        }
         Msg::Close(id) => {
+            if s.window != Some(id) {
+                return Task::none();
+            }
+            s.focused = false;
             if !s.tray {
                 return iced::exit();
             }
@@ -199,8 +274,22 @@ fn update(s: &mut State, msg: Msg) -> Task<Msg> {
         }
         Msg::Command(v) => s.command = v,
         Msg::Project(v) => s.project = v,
-        Msg::Ask(v) => s.ask = v,
-        Msg::Filter(v) => s.filter = v,
+        Msg::Mode(v) => s.mode = v,
+        Msg::Filter(v) => {
+            s.filter.clone_from(&v);
+            return Task::perform(
+                async move {
+                    tokio::time::sleep(Duration::from_millis(180)).await;
+                    v
+                },
+                Msg::Search,
+            );
+        }
+        Msg::Search(query) => {
+            if s.filter == query && s.snapshot.as_ref().is_none_or(|snap| snap.filter != query) {
+                return update(s, Msg::Run(Action::Poll));
+            }
+        }
         Msg::CheckQueue => {
             return Task::perform(
                 async {
@@ -214,10 +303,8 @@ fn update(s: &mut State, msg: Msg) -> Task<Msg> {
             );
         }
         Msg::Pending(id) => {
-            if id > s.last_pending && s.window.is_none() {
-                s.last_pending = id;
-                s.page = Page::Activity;
-                return open_window(s);
+            if s.window.is_none() {
+                return show_pending(s, id);
             }
         }
         Msg::Run(action) => {
@@ -228,9 +315,10 @@ fn update(s: &mut State, msg: Msg) -> Task<Msg> {
             if matches!(action, Action::Decide(..)) {
                 s.review = None;
             }
+            let filter = s.filter.clone();
             return Task::perform(
                 async move {
-                    tokio::task::spawn_blocking(move || manage::perform(action))
+                    tokio::task::spawn_blocking(move || manage::perform(action, filter))
                         .await
                         .map_err(|e| e.to_string())?
                         .map_err(|e| format!("{e:#}"))
@@ -257,14 +345,22 @@ fn update(s: &mut State, msg: Msg) -> Task<Msg> {
                 s.notice = note;
                 s.error = false;
             }
-            if s.window.is_some() {
-                for entry in &snap.history {
-                    if entry.status == "Pending" {
-                        s.last_pending = s.last_pending.max(entry.id);
-                    }
-                }
-            }
+            let newest = snap
+                .history
+                .iter()
+                .filter(|e| e.status == "Pending")
+                .map(|e| e.id)
+                .max()
+                .unwrap_or_default();
+            let outdated = snap.filter != s.filter;
             s.snapshot = Some(snap);
+            if s.window.is_some() {
+                let show = show_pending(s, newest);
+                if outdated {
+                    return Task::batch([show, update(s, Msg::Run(Action::Poll))]);
+                }
+                return show;
+            }
         }
     }
     Task::none()
@@ -295,6 +391,26 @@ fn action(label: &str, enabled: bool, op: Action) -> Element<'_, Msg> {
         .on_press_maybe(enabled.then_some(Msg::Run(op)))
         .into()
 }
+// Bound the text sent to the list renderer, leaving the full label for search and review.
+fn command_preview(label: &str) -> String {
+    let mut chars = label.chars();
+    let mut preview: String = chars
+        .by_ref()
+        .take(100)
+        .map(|c| {
+            if c.is_whitespace() || c.is_control() {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    if chars.next().is_some() {
+        preview.push('…');
+    }
+    preview
+}
+
 fn view(s: &State, _: window::Id) -> Element<'_, Msg> {
     let p = s.theme.theme().palette();
     let muted = Color { a: 0.82, ..p.text };
@@ -403,15 +519,29 @@ fn view(s: &State, _: window::Id) -> Element<'_, Msg> {
                 id: 0,
                 command: s.command.trim().to_owned(),
                 project: s.project.clone(),
-                ask: s.ask,
+                ask: s.mode == Mode::Ask,
             };
             let save = action(
                 "Save permission",
                 !s.requests.busy && !s.command.trim().is_empty(),
-                Action::Save(rule),
+                if s.mode == Mode::Deny {
+                    Action::Deny(rule.command)
+                } else {
+                    Action::Save(rule)
+                },
             );
-            let hints = "Enter one name per permission. * matches any number of characters and ? matches one. All arguments are allowed, including commands that can reveal credentials.";
-            let command = text_input("Command name or pattern, e.g. gh or git-*", &s.command)
+            let (hints, placeholder) = if s.mode == Mode::Deny {
+                (
+                    "Deny applies last, across all projects. Enter a name alone for all arguments, or literal words with an optional final * for zero or more extra arguments.",
+                    "Deny pattern, e.g. gh auth status *",
+                )
+            } else {
+                (
+                    "Use * for any number of characters and ? for one. All arguments are allowed unless a deny rule matches. Commands can reveal credentials.",
+                    "Command name or pattern, e.g. gh or git-*",
+                )
+            };
+            let command = text_input(placeholder, &s.command)
                 .style(input_style)
                 .on_input(Msg::Command)
                 .padding(10);
@@ -422,13 +552,22 @@ fn view(s: &State, _: window::Id) -> Element<'_, Msg> {
             .style(input_style)
             .on_input(Msg::Project)
             .padding(10);
-            let ask = checkbox(s.ask).label("Ask every time").on_toggle(Msg::Ask);
+            let ask = radio("Ask every time", Mode::Ask, Some(s.mode), Msg::Mode);
+            let always = radio("Always allow", Mode::Allow, Some(s.mode), Msg::Mode);
+            let deny = radio("Deny", Mode::Deny, Some(s.mode), Msg::Mode);
             content = content
                 .push(text("Add a command").size(22))
                 .push(text(hints).size(15).color(muted))
-                .push(command)
-                .push(project)
-                .push(row![ask, space::horizontal(), save].align_y(Center))
+                .push(command);
+            if s.mode != Mode::Deny {
+                content = content.push(project);
+            }
+            content = content
+                .push(
+                    row![ask, always, deny, space::horizontal(), save]
+                        .spacing(16)
+                        .align_y(Center),
+                )
                 .push(text("Saved permissions").size(19));
             if let Some(data) = snap {
                 if data.rules.is_empty() {
@@ -453,11 +592,34 @@ fn view(s: &State, _: window::Id) -> Element<'_, Msg> {
                             ]
                             .spacing(4)
                             .width(Fill),
+                            action(
+                                if r.ask {
+                                    "Always allow"
+                                } else {
+                                    "Ask every time"
+                                },
+                                !s.requests.busy,
+                                Action::ToggleApproval(r.clone())
+                            ),
                             action("Remove", !s.requests.busy, Action::Delete(r.id))
                         ]
                         .align_y(Center)
                         .spacing(10),
                     )
+                }
+                if !data.denials.is_empty() {
+                    content = content.push(text("Deny rules · all projects").size(19));
+                    for d in &data.denials {
+                        content = content.push(
+                            row![
+                                text("DENY").size(13).color(p.danger).width(65),
+                                text(&d.pattern).font(Font::MONOSPACE).size(14).width(Fill),
+                                action("Remove", !s.requests.busy, Action::RemoveDenial(d.id))
+                            ]
+                            .align_y(Center)
+                            .spacing(10),
+                        );
+                    }
                 }
             }
         }
@@ -475,14 +637,53 @@ fn view(s: &State, _: window::Id) -> Element<'_, Msg> {
                         "Request #{} at {} runs from / with your account’s access.",
                         e.id, e.time
                     )))
-                    .push(text(&e.label).font(Font::MONOSPACE).size(16))
                     .push(
-                        row![
-                            action("Deny", !s.requests.busy, Action::Decide(e.id, false)),
-                            action("Allow once", !s.requests.busy, Action::Decide(e.id, true))
-                        ]
-                        .spacing(12),
+                        container(scrollable(
+                            text(&e.label)
+                                .font(Font::MONOSPACE)
+                                .size(16)
+                                .wrapping(text::Wrapping::WordOrGlyph)
+                                .width(Fill),
+                        ))
+                        .max_height(200)
+                        .width(Fill),
                     );
+                let mut actions = row![
+                    action(
+                        "Deny",
+                        !s.requests.busy,
+                        Action::Decide(e.id, Decision::Deny)
+                    ),
+                    action(
+                        "Allow once",
+                        !s.requests.busy,
+                        Action::Decide(e.id, Decision::Once)
+                    )
+                ]
+                .spacing(12);
+                if let Some(rule) =
+                    snap.and_then(|data| data.rules.iter().find(|r| r.ask && Some(r.id) == e.rule))
+                {
+                    let scope = if rule.project.is_empty() {
+                        "all projects"
+                    } else {
+                        &rule.project
+                    };
+                    content = content.push(
+                        text(format!(
+                            "Always allow applies to every request matching “{}” in {}.",
+                            rule.command, scope
+                        ))
+                        .size(15)
+                        .color(p.warning),
+                    );
+                    actions = actions.push(action(
+                        "Always allow",
+                        !s.requests.busy,
+                        Action::Decide(e.id, Decision::Always(rule.clone())),
+                    ));
+                }
+                content = content.push(actions);
             } else {
                 content = content.push(text("This request is no longer pending."));
             }
@@ -493,34 +694,36 @@ fn view(s: &State, _: window::Id) -> Element<'_, Msg> {
             );
         }
         Page::Activity => {
-            let filter = text_input("Filter activity", &s.filter)
+            let filter = text_input("Search last 8 hours", &s.filter)
                 .style(input_style)
                 .on_input(Msg::Filter)
                 .width(240)
                 .padding(8);
-            let note = "Newest 300 requests  /  Approvals expire after 60 seconds  /  Command output is never logged";
+            let note = format!(
+                "Up to {} requests  /  Pending approvals always shown first  /  Approvals expire after 60 seconds",
+                store::ACTIVITY_LIMIT
+            );
             content = content
                 .push(
                     row![text("Last 8 hours").size(22), space::horizontal(), filter]
                         .align_y(Center),
                 )
                 .push(text(note).size(14).color(muted));
-            let query = s.filter.to_lowercase();
+            let searching = snap.is_none_or(|data| data.filter != s.filter);
             let mut shown = 0;
             if let Some(data) = snap {
                 for e in &data.history {
-                    if !query.is_empty()
-                        && e.status != "Pending"
-                        && !format!("{} {}", e.label, e.status)
-                            .to_lowercase()
-                            .contains(&query)
-                    {
+                    if searching && e.status != "Pending" {
                         continue;
                     }
                     shown += 1;
                     let mut line = row![
                         text(&e.time).size(14).font(Font::MONOSPACE).color(muted),
-                        text(&e.label).size(15).font(Font::MONOSPACE).width(Fill)
+                        text(command_preview(&e.label))
+                            .size(15)
+                            .font(Font::MONOSPACE)
+                            .wrapping(text::Wrapping::WordOrGlyph)
+                            .width(Fill)
                     ]
                     .align_y(Center)
                     .spacing(16);
@@ -543,7 +746,9 @@ fn view(s: &State, _: window::Id) -> Element<'_, Msg> {
             if shown == 0 {
                 content = content.push(
                     container(
-                        text(if s.filter.is_empty() {
+                        text(if searching {
+                            "Searching…"
+                        } else if s.filter.is_empty() {
                             "No recent requests"
                         } else {
                             "No matches"
@@ -567,7 +772,10 @@ fn view(s: &State, _: window::Id) -> Element<'_, Msg> {
     root = root.push(
         container(stack![
             pattern,
-            scrollable(content.padding(17)).width(Fill).height(Fill)
+            scrollable(content.padding(17))
+                .id("page")
+                .width(Fill)
+                .height(Fill)
         ])
         .padding(5)
         .clip(true)
@@ -580,7 +788,63 @@ fn view(s: &State, _: window::Id) -> Element<'_, Msg> {
 
 #[cfg(test)]
 mod tests {
-    use super::Requests;
+    use super::*;
+
+    #[test]
+    fn only_new_pending_requests_surface_an_unfocused_window() {
+        let (mut s, _) = boot(Arc::new(include_str!("../theme.toml").parse().unwrap()));
+        s.page = Page::Permissions;
+        let window = s.window.unwrap();
+        let _ = update(&mut s, Msg::Focus(window, true));
+        let _ = show_pending(&mut s, 1);
+        assert_eq!(s.page, Page::Permissions);
+        let _ = update(&mut s, Msg::Focus(window, false));
+        let _ = show_pending(&mut s, 1);
+        assert_eq!(s.page, Page::Permissions);
+
+        let snapshot = |status: &str| Msg::Done {
+            poll: true,
+            result: Ok(Snapshot {
+                installed: true,
+                active: Ok(true),
+                rules: vec![],
+                denials: vec![],
+                notice: None,
+                filter: String::new(),
+                history: vec![store::Entry {
+                    id: 2,
+                    status: status.into(),
+                    time: String::new(),
+                    label: "printf hello".into(),
+                    rule: None,
+                }],
+            }),
+        };
+        let _ = update(&mut s, snapshot("Running"));
+        assert_eq!(s.page, Page::Permissions);
+        let _ = update(&mut s, snapshot("Pending"));
+        assert_eq!(s.page, Page::Activity);
+        assert_eq!(s.last_pending, 2);
+
+        s.tray = true;
+        let id = s.window.unwrap();
+        let _ = update(&mut s, Msg::Close(id));
+        let _ = update(&mut s, Msg::Pending(2));
+        assert!(s.window.is_none());
+        let _ = update(&mut s, Msg::Pending(3));
+        assert!(s.window.is_some());
+        assert_eq!(s.page, Page::Activity);
+    }
+
+    #[test]
+    fn previews_bound_multiline_and_unicode_commands() {
+        assert_eq!(command_preview("gh status"), "gh status");
+        assert_eq!(command_preview("gh\npr\tview"), "gh pr view");
+        let prefix = "界".repeat(100);
+        assert_eq!(command_preview(&prefix), prefix);
+        let long = format!("{prefix}{}", "x".repeat(16000));
+        assert_eq!(command_preview(&long), format!("{prefix}…"));
+    }
 
     #[test]
     fn refresh_keeps_controls_enabled_and_deduplicates_ticks() {

@@ -37,6 +37,7 @@ pub fn open() -> Result<Connection> {
     db.busy_timeout(std::time::Duration::from_secs(3))?;
     db.execute_batch("PRAGMA secure_delete=ON;
     CREATE TABLE IF NOT EXISTS rules(id INTEGER PRIMARY KEY AUTOINCREMENT, command TEXT UNIQUE, project TEXT, ask INTEGER);
+    CREATE TABLE IF NOT EXISTS denials(id INTEGER PRIMARY KEY AUTOINCREMENT, pattern TEXT NOT NULL UNIQUE);
     CREATE TABLE IF NOT EXISTS log(id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER DEFAULT(unixepoch()), label TEXT, status TEXT, rule INTEGER);
     CREATE INDEX IF NOT EXISTS by_time ON log(ts);
     CREATE INDEX IF NOT EXISTS activity_order ON log((status='Pending') DESC,id DESC);
@@ -135,13 +136,95 @@ impl Rule {
         Some(words)
     }
 }
-pub fn select_rule(db: &Connection, req: &Request) -> Result<Option<(Rule, Vec<String>)>> {
+#[derive(Clone, Debug)]
+pub struct Denial {
+    pub id: i64,
+    pub pattern: String,
+}
+
+impl Denial {
+    pub fn save(db: &Connection, pattern: &str) -> Result<()> {
+        ensure!(
+            pattern.len() < 2048 && !pattern.chars().any(char::is_control),
+            "Invalid or oversized deny pattern"
+        );
+        let words: Vec<_> = pattern.split_whitespace().collect();
+        ensure!(
+            words.first().is_some_and(|name| valid_name(name)),
+            "Enter a command name or wildcard"
+        );
+        glob::Pattern::new(words[0])?;
+        for (i, word) in words.iter().enumerate().skip(1) {
+            ensure!(
+                (*word == "*" && i + 1 == words.len())
+                    || !word.contains(['*', '?', '[', ']', '\\', '"', '\'']),
+                "Use literal argument words and an optional final *"
+            );
+        }
+        db.execute(
+            "INSERT INTO denials(pattern) VALUES(?) ON CONFLICT(pattern) DO NOTHING",
+            [words.join(" ")],
+        )?;
+        Ok(())
+    }
+
+    fn matches(&self, argv: &[String]) -> Result<bool> {
+        let Some((name, args)) = argv.split_first() else {
+            return Ok(false);
+        };
+        let mut words = self.pattern.split_whitespace();
+        if !glob::Pattern::new(words.next().context("Empty deny pattern")?)?.matches(name) {
+            return Ok(false);
+        }
+        // A bare command covers all arguments. Otherwise compare whole argv entries.
+        let mut expected = words.peekable();
+        if expected.peek().is_none() {
+            return Ok(true);
+        }
+        let mut actual = args.iter();
+        for word in expected {
+            if word == "*" {
+                return Ok(true);
+            }
+            if actual.next().map(String::as_str) != Some(word) {
+                return Ok(false);
+            }
+        }
+        Ok(actual.next().is_none())
+    }
+}
+
+pub fn denials(db: &Connection) -> Result<Vec<Denial>> {
+    let mut stmt = db.prepare("SELECT id,pattern FROM denials ORDER BY id DESC")?;
+    Ok(stmt
+        .query_map([], |r| {
+            Ok(Denial {
+                id: r.get(0)?,
+                pattern: r.get(1)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+pub enum Selection {
+    Unmatched,
+    Denied,
+    Matched(Rule, Vec<String>),
+}
+
+pub fn select_rule(db: &Connection, req: &Request) -> Result<Selection> {
     for rule in rules(db)? {
         if let Some(words) = rule.resolve(req) {
-            return Ok(Some((rule, words)));
+            // Only a positive match can reach the final, global deny filter.
+            for denial in denials(db)? {
+                if denial.matches(&req.argv)? {
+                    return Ok(Selection::Denied);
+                }
+            }
+            return Ok(Selection::Matched(rule, words));
         }
     }
-    Ok(None)
+    Ok(Selection::Unmatched)
 }
 pub fn rules(db: &Connection) -> Result<Vec<Rule>> {
     let mut stmt =
@@ -163,25 +246,67 @@ pub struct Entry {
     pub time: String,
     pub label: String,
     pub status: String,
+    pub rule: Option<i64>,
 }
-pub fn decide(db: &Connection, id: i64, yes: bool) -> Result<()> {
+#[derive(Clone, Debug)]
+pub enum Decision {
+    Deny,
+    Once,
+    Always(Rule),
+}
+
+pub fn toggle_approval(db: &Connection, rule: &Rule) -> Result<()> {
     let changed = db.execute(
-        "UPDATE log SET status=? WHERE id=? AND status='Pending' AND ts > unixepoch()-60",
-        params![if yes { "Approved" } else { "Denied" }, id],
+        "UPDATE rules SET ask=? WHERE id=? AND command=? AND project=? AND ask=?",
+        params![!rule.ask, rule.id, rule.command, rule.project, rule.ask],
     )?;
-    ensure!(changed == 1, "Request expired or already handled");
+    ensure!(
+        changed == 1,
+        "Permission changed or removed. Review it again."
+    );
     Ok(())
 }
 
-pub fn history(db: &Connection) -> Result<Vec<Entry>> {
-    let mut stmt=db.prepare("SELECT id,time(ts,'unixepoch','localtime'),label,status FROM log ORDER BY status='Pending' DESC,id DESC LIMIT 300")?;
+pub fn decide(db: &mut Connection, id: i64, decision: Decision) -> Result<()> {
+    let tx = db.transaction()?;
+    let status = if matches!(decision, Decision::Deny) {
+        "Denied"
+    } else {
+        "Approved"
+    };
+    let changed = tx.execute(
+        "UPDATE log SET status=? WHERE id=? AND status='Pending' AND ts > unixepoch()-60",
+        params![status, id],
+    )?;
+    ensure!(changed == 1, "Request expired or already handled");
+    if let Decision::Always(rule) = decision {
+        let linked: Option<i64> =
+            tx.query_row("SELECT rule FROM log WHERE id=?", [id], |r| r.get(0))?;
+        ensure!(rule.ask && linked == Some(rule.id), "Permission mismatch");
+        toggle_approval(&tx, &rule)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+pub const ACTIVITY_LIMIT: i64 = 50;
+
+pub fn history(db: &Connection, filter: &str) -> Result<Vec<Entry>> {
+    // Pending approvals stay visible regardless of the search and count toward the cap.
+    let mut stmt = db.prepare(
+        "SELECT id,time(ts,'unixepoch','localtime'),label,status,rule FROM log
+         WHERE ts > unixepoch()-28800
+           AND (status='Pending' OR ?1='' OR instr(lower(label || ' ' || status), lower(?1)) > 0)
+         ORDER BY status='Pending' DESC,id DESC LIMIT ?2",
+    )?;
     Ok(stmt
-        .query_map([], |r| {
+        .query_map(params![filter, ACTIVITY_LIMIT], |r| {
             Ok(Entry {
                 id: r.get(0)?,
                 time: r.get(1)?,
                 label: r.get(2)?,
                 status: r.get(3)?,
+                rule: r.get(4)?,
             })
         })?
         .collect::<rusqlite::Result<_>>()?)

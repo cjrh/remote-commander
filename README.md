@@ -20,20 +20,21 @@ your `PATH`.
    save it somewhere permanent, make it executable, and launch it.
 2. In **Setup**, select **Install server and client**, then **Start server**.
 3. In **Permissions**, enter `printf`, leave **Ask every time**
-   checked, and select **Save permission**.
+   selected, and select **Save permission**.
 4. Run `remote-command printf hello` in a terminal.
 5. In **Activity**, select **Review**, check the command, and select
    **Allow once**. Your terminal should print `hello`.
 
 You have 60 seconds to approve a request. Closing the window hides it in the
-tray when available, and new requests reopen it. If you quit the app, reopen
-it to approve requests. The server keeps running until you select **Stop
+tray when available. Each new request needing approval opens **Activity**
+if the window is hidden or in the background. Requests that run automatically
+do not interrupt you. If you quit the app, reopen it to approve requests. The server keeps running until you select **Stop
 server** or end your user session.
 
 ## Use GitHub with Playpen
 
 Sign in to `gh` on the host. Save **gh** in **Permissions** and keep **Ask
-every time** checked. Review the full request before approving it. A name
+every time** selected. Review the full request before approving it. A name
 allows every subcommand, including those that can print credentials.
 
 From your project directory, start an agent with access to the client and
@@ -56,8 +57,21 @@ the dry run for credential files, SSH sockets, and broker state.
 
 ## Permissions and history
 
+Choose **Always allow** in **Review** to approve this request and save that
+choice for the entire displayed permission, including any wildcard and
+project filter. In **Permissions**, switch a saved rule between **Ask every
+time** and **Always allow**. This affects future requests. Other pending
+requests still need a decision.
+
 - Save one command name per entry. Use `*` for any number of characters
   or `?` for one, e.g. `git-*`. Arguments pass through unchanged.
+- **Deny** applies last across all projects, after an Ask or Always allow
+  match and before any prompt or execution. The server checks again after
+  approval. Removing a denial leaves the original permission in place.
+  A bare name blocks all arguments. Add literal, space-separated words for
+  an exact argument match. A final `*` covers zero or more additional arguments.
+  For example, `gh auth status *` also blocks plain `gh auth status`.
+  This filters specific invocations and cannot guarantee credential isolation.
 - Names match incoming requests even if the program isn’t installed yet.
   After approval, the server searches for an executable in order. A missing
   command returns 127. Existing absolute-path rules retain their argument
@@ -67,12 +81,14 @@ the dry run for credential files, SSH sockets, and broker state.
   after changing `PATH`. Newly installed programs in those directories
   work immediately. Aliases, functions and client-side PATH changes do not apply.
 - After upgrading the GUI, use **Setup → Update server and client** before
-  using name permissions.
+  relying on deny rules. Older servers ignore them.
 - Commands run as you. Output goes straight to the client. Avoid interpreters,
   programs the agent can modify, and commands that reveal secrets.
 - The optional project filter uses a path supplied by the client. Any client
   running as your user with socket access can claim that path.
-- **Activity** shows up to 300 requests, pending first. History keeps roughly
+- **Activity** searches commands and statuses across the last eight hours.
+  It loads at most 50 rows, including pending approvals first even during
+  searches. History keeps roughly
   10,000 entries for up to eight hours. It records matched arguments but
   omits output. Keep secrets out of arguments.
 

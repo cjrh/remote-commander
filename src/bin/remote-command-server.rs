@@ -3,7 +3,7 @@ use nix::{
     sys::signal::{Signal, killpg},
     unistd::{Pid, getuid},
 };
-use remote_commander::*;
+use remote_commander::{store::Selection, *};
 use rusqlite::{TransactionBehavior, params};
 use std::{
     ffi::{OsStr, OsString},
@@ -105,14 +105,20 @@ async fn handle(req: Request, io: &mut UnixStream, path: &OsStr) -> Result<Reply
     let (id, rule, words) = {
         // Serialize the policy check and claim with edits from the manager.
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let selected = store::select_rule(&tx, &req)?;
-        let Some((rule, words)) = selected.filter(|_| valid) else {
-            tx.execute(
-                "INSERT INTO log(label,status) VALUES('Unmatched request','Denied')",
-                [],
-            )?;
+        let selected = if valid {
+            store::select_rule(&tx, &req)?
+        } else {
+            Selection::Unmatched
+        };
+        let Selection::Matched(rule, words) = selected else {
+            let (label, message) = if matches!(selected, Selection::Denied) {
+                (shell_words::join(&req.argv), "blocked by deny rule")
+            } else {
+                ("Unmatched request".to_owned(), "no matching permission")
+            };
+            tx.execute("INSERT INTO log(label,status) VALUES(?,'Denied')", [label])?;
             tx.commit()?;
-            return Ok(Reply::error(126, "no matching permission"));
+            return Ok(Reply::error(126, message));
         };
         let label = shell_words::join(&words);
         tx.execute(
@@ -147,8 +153,7 @@ async fn handle(req: Request, io: &mut UnixStream, path: &OsStr) -> Result<Reply
         }
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         // Resolve in priority order again, including any newly added rules.
-        let current = store::select_rule(&tx, &req)?
-            .is_some_and(|(current, w)| current.id == rule.id && w == words);
+        let current = matches!(store::select_rule(&tx, &req)?, Selection::Matched(current, w) if current.id == rule.id && w == words);
         if !current {
             tx.execute(
                 "UPDATE log SET status='Revoked' WHERE id=? AND status='Approved'",

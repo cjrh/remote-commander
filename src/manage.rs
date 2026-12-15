@@ -11,15 +11,20 @@ pub enum Action {
     Start,
     Stop,
     Save(Rule),
+    Deny(String),
+    RemoveDenial(i64),
     Delete(i64),
-    Decide(i64, bool),
+    ToggleApproval(Rule),
+    Decide(i64, store::Decision),
 }
 #[derive(Clone, Debug)]
 pub struct Snapshot {
     pub installed: bool,
     pub active: Result<bool, String>,
     pub rules: Vec<Rule>,
+    pub denials: Vec<store::Denial>,
     pub history: Vec<Entry>,
+    pub filter: String,
     pub notice: Option<String>,
 }
 fn ctl(args: &[&str]) -> Result<String> {
@@ -75,12 +80,12 @@ fn install(bin: &Path, units: &Path) -> Result<()> {
     }
     Ok(())
 }
-pub fn perform(action: Action) -> Result<Snapshot> {
+pub fn perform(action: Action, filter: String) -> Result<Snapshot> {
     let bin = dirs::home_dir().context("Missing HOME")?.join(".local/bin");
     let units = dirs::config_dir()
         .context("Missing XDG config")?
         .join("systemd/user");
-    let db = store::open()?;
+    let mut db = store::open()?;
     let notice = match action {
         Action::Poll => None,
         Action::Install => {
@@ -96,6 +101,14 @@ pub fn perform(action: Action) -> Result<Snapshot> {
             db.execute("UPDATE log SET status='Interrupted' WHERE status IN ('Approved','Running','Pending')",[])?;
             Some("Server stopped.")
         }
+        Action::Deny(pattern) => {
+            store::Denial::save(&db, &pattern)?;
+            Some("Global deny rule saved. Make sure the server is up to date.")
+        }
+        Action::RemoveDenial(id) => {
+            db.execute("DELETE FROM denials WHERE id=?", [id])?;
+            Some("Deny rule removed.")
+        }
         Action::Save(r) => {
             r.save(&db)?;
             Some("Permission saved. New requests use it immediately.")
@@ -104,8 +117,12 @@ pub fn perform(action: Action) -> Result<Snapshot> {
             db.execute("DELETE FROM rules WHERE id=?", [id])?;
             Some("Permission removed.")
         }
-        Action::Decide(id, yes) => {
-            store::decide(&db, id, yes)?;
+        Action::ToggleApproval(rule) => {
+            store::toggle_approval(&db, &rule)?;
+            Some("Permission updated for future requests.")
+        }
+        Action::Decide(id, decision) => {
+            store::decide(&mut db, id, decision)?;
             None
         }
     };
@@ -117,7 +134,9 @@ pub fn perform(action: Action) -> Result<Snapshot> {
         installed,
         active: active().map_err(|e| e.to_string()),
         rules: store::rules(&db)?,
-        history: store::history(&db)?,
+        denials: store::denials(&db)?,
+        history: store::history(&db, &filter)?,
+        filter,
         notice: notice.map(str::to_owned),
     })
 }
