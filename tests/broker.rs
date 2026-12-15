@@ -35,12 +35,42 @@ fn live_client_server() {
     let root = temp.path();
     fs::create_dir(root.join("remote-commander")).unwrap();
     let socket = root.join("remote-commander/control.sock");
-    let _server = Service(
-        Command::new("systemd-socket-activate")
-            .arg("-l")
-            .arg(&socket)
+    let first = root.join("first");
+    let second = root.join("second");
+    fs::create_dir(&first).unwrap();
+    fs::create_dir(&second).unwrap();
+    let mut activate = Command::new("systemd-socket-activate");
+    activate
+        .arg("-l")
+        .arg(&socket)
+        .arg("-E")
+        .arg(format!("XDG_STATE_HOME={}", root.display()));
+    if Path::new("/usr/bin/fish").is_file() {
+        // Only Fish knows about these directories. A greeting must not pollute PATH.
+        fs::create_dir(root.join("fish")).unwrap();
+        fs::write(
+            root.join("fish/config.fish"),
+            "echo greeting\nset -gx PATH $HOME/first $HOME/second /usr/bin /bin\n",
+        )
+        .unwrap();
+        activate
             .arg("-E")
-            .arg(format!("XDG_STATE_HOME={}", root.display()))
+            .arg(format!("HOME={}", root.display()))
+            .arg("-E")
+            .arg(format!("XDG_CONFIG_HOME={}", root.display()))
+            .arg("-E")
+            .arg("REMOTE_COMMAND_PATH_SHELL=/usr/bin/fish")
+            .arg("-E")
+            .arg("PATH=/usr/bin:/bin");
+    } else {
+        activate.arg("-E").arg(format!(
+            "PATH={}:{}:/usr/bin:/bin",
+            first.display(),
+            second.display()
+        ));
+    }
+    let _server = Service(
+        activate
             .arg(env!("CARGO_BIN_EXE_remote-command-server"))
             .spawn()
             .unwrap(),
@@ -65,7 +95,12 @@ fn live_client_server() {
         .save(&db)
         .unwrap()
     };
-    save("/usr/bin/printf '%s' 'literal $HOME' {n}", false);
+    // A pre-upgrade rule must still limit arguments.
+    db.execute(
+        "INSERT INTO rules(command,project,ask) VALUES(?, '', 0)",
+        ["/usr/bin/printf '%s' 'literal $HOME' {n}"],
+    )
+    .unwrap();
     let out = run(&["printf", "%s", "literal $HOME", "42"]);
     assert_eq!(out.stdout, b"literal $HOME42");
     assert_eq!(
@@ -74,9 +109,9 @@ fn live_client_server() {
             .code(),
         Some(126)
     );
-    save("/usr/bin/false", false);
+    save("false", false);
     assert_eq!(run(&["false"]).status.code(), Some(1));
-    save("/usr/bin/pwd", true);
+    save("pwd", true);
     for (answer, code) in [("Approved", 0), ("Denied", 126)] {
         let mut client = cli(root);
         let child = client
@@ -107,14 +142,29 @@ fn live_client_server() {
         .unwrap();
     assert_eq!(count, 3);
 
+    save("print?", false);
+    assert_eq!(
+        run(&["printf", "%s", "two words", "$HOME"]).stdout,
+        b"two words$HOME"
+    );
+    assert_eq!(run(&["/usr/bin/printf", "hello"]).status.code(), Some(126));
+    save("echo", false);
+    assert_eq!(run(&["echo", "one", "two"]).stdout, b"one two\n");
+    assert_eq!(run(&["echo"]).stdout, b"\n");
+    save("future-*", false);
+    assert_eq!(run(&["future-tool"]).status.code(), Some(127));
+    std::os::unix::fs::symlink("/usr/bin/false", second.join("future-tool")).unwrap();
+    assert_eq!(run(&["future-tool"]).status.code(), Some(1));
+    std::os::unix::fs::symlink("/usr/bin/true", first.join("future-tool")).unwrap();
+    assert!(run(&["future-tool"]).status.success());
     // Children must never inherit the systemd activation socket.
-    save("/usr/bin/test -S /proc/self/fd/3", false);
+    save("test", false);
     assert_eq!(
         run(&["test", "-S", "/proc/self/fd/3"]).status.code(),
         Some(1)
     );
 
-    save("/usr/bin/yes", false);
+    save("yes", false);
     let out = run(&["yes"]);
     assert_eq!(out.status.code(), Some(125));
     assert!(out.stdout.is_empty());
@@ -130,7 +180,7 @@ fn live_client_server() {
     });
     db.execute_batch(
         "BEGIN IMMEDIATE;
-        DELETE FROM rules WHERE command='/usr/bin/pwd';
+        DELETE FROM rules WHERE command='pwd';
         UPDATE log SET status='Approved' WHERE status='Pending';
         COMMIT;",
     )

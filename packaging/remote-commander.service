@@ -4,6 +4,7 @@ Requires=remote-commander.socket
 After=remote-commander.socket
 
 [Service]
+Environment=REMOTE_COMMAND_PATH_SHELL=/usr/bin/fish
 ExecStart=%h/.local/bin/remote-command-server
 UMask=0077
 NoNewPrivileges=yes

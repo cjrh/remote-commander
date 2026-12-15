@@ -19,7 +19,7 @@ your `PATH`.
 1. Download the [latest AppImage](https://github.com/cjrh/remote-commander/releases/latest),
    save it somewhere permanent, make it executable, and launch it.
 2. In **Setup**, select **Install server and client**, then **Start server**.
-3. In **Permissions**, enter `/usr/bin/printf hello`, leave **Ask every time**
+3. In **Permissions**, enter `printf`, leave **Ask every time**
    checked, and select **Save permission**.
 4. Run `remote-command printf hello` in a terminal.
 5. In **Activity**, select **Review**, check the command, and select
@@ -32,13 +32,9 @@ server** or end your user session.
 
 ## Use GitHub with Playpen
 
-Sign in to `gh` on the host. Find its path with `command -v gh`, then save
-this permission using your path and repository. Keep `{n}` as written to
-allow any positive pull request number.
-
-```text
-/usr/bin/gh pr view {n} --repo owner/repo
-```
+Sign in to `gh` on the host. Save **gh** in **Permissions** and keep **Ask
+every time** checked. Review the full request before approving it. A name
+allows every subcommand, including those that can print credentials.
 
 From your project directory, start an agent with access to the client and
 the server’s Unix socket. Replace `codex` with `claude`, `agy`, or `pi` as needed.
@@ -60,15 +56,25 @@ the dry run for credential files, SSH sockets, and broker state.
 
 ## Permissions and history
 
-- Save an absolute executable path and exact arguments. The client uses the
-  program name. Quoting groups arguments, and no shell runs.
+- Save one command name per entry. Use `*` for any number of characters
+  or `?` for one, e.g. `git-*`. Arguments pass through unchanged.
+- Names match incoming requests even if the program isn’t installed yet.
+  After approval, the server searches for an executable in order. A missing
+  command returns 127. Existing absolute-path rules retain their argument
+  restrictions. Rules requiring approval take priority.
+- At startup the service reads the absolute directories on interactive
+  Fish’s `PATH` (or its own `PATH` if `/usr/bin/fish` is absent). Restart
+  after changing `PATH`. Newly installed programs in those directories
+  work immediately. Aliases, functions and client-side PATH changes do not apply.
+- After upgrading the GUI, use **Setup → Update server and client** before
+  using name permissions.
 - Commands run as you. Output goes straight to the client. Avoid interpreters,
   programs the agent can modify, and commands that reveal secrets.
 - The optional project filter uses a path supplied by the client. Any client
   running as your user with socket access can claim that path.
 - **Activity** shows up to 300 requests, pending first. History keeps roughly
   10,000 entries for up to eight hours. It records matched arguments but
-  omits output. Keep secrets out of rules.
+  omits output. Keep secrets out of arguments.
 
 Commands have 30 seconds to finish and 1 MiB each for stdout and stderr.
 They receive no interactive input. For server logs, run

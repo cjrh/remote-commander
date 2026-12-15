@@ -44,6 +44,39 @@ enum Page {
     Permissions,
     Setup,
 }
+#[derive(Default)]
+struct Requests {
+    busy: bool,
+    polling: bool,
+    discard_poll: bool,
+}
+
+impl Requests {
+    fn begin(&mut self, poll: bool) -> bool {
+        if self.busy || (poll && self.polling) {
+            return false;
+        }
+        if poll {
+            self.polling = true;
+        } else {
+            self.busy = true;
+            // A click takes priority over an older snapshot, even if it arrives later.
+            self.discard_poll = self.polling;
+        }
+        true
+    }
+
+    fn finish(&mut self, poll: bool) -> bool {
+        if poll {
+            self.polling = false;
+            !std::mem::take(&mut self.discard_poll)
+        } else {
+            self.busy = false;
+            true
+        }
+    }
+}
+
 struct State {
     theme: Arc<ThemeConfig>,
     pattern: svg::Handle,
@@ -52,7 +85,7 @@ struct State {
     zoom: zoom::Zoom,
     page: Page,
     snapshot: Option<Snapshot>,
-    busy: bool,
+    requests: Requests,
     last_pending: i64,
     review: Option<i64>,
     notice: String,
@@ -72,7 +105,10 @@ enum Msg {
     Run(Action),
     CheckQueue,
     Pending(i64),
-    Done(Result<Snapshot, String>),
+    Done {
+        poll: bool,
+        result: Result<Snapshot, String>,
+    },
     Command(String),
     Project(String),
     Ask(bool),
@@ -87,7 +123,7 @@ fn boot(theme: Arc<ThemeConfig>) -> (State, Task<Msg>) {
         zoom: Default::default(),
         page: Page::Activity,
         snapshot: None,
-        busy: false,
+        requests: Requests::default(),
         last_pending: 0,
         review: None,
         notice: String::new(),
@@ -185,13 +221,13 @@ fn update(s: &mut State, msg: Msg) -> Task<Msg> {
             }
         }
         Msg::Run(action) => {
-            if s.busy {
+            let poll = matches!(action, Action::Poll);
+            if !s.requests.begin(poll) {
                 return Task::none();
             }
             if matches!(action, Action::Decide(..)) {
                 s.review = None;
             }
-            s.busy = true;
             return Task::perform(
                 async move {
                     tokio::task::spawn_blocking(move || manage::perform(action))
@@ -199,11 +235,21 @@ fn update(s: &mut State, msg: Msg) -> Task<Msg> {
                         .map_err(|e| e.to_string())?
                         .map_err(|e| format!("{e:#}"))
                 },
-                Msg::Done,
+                move |result| Msg::Done { poll, result },
             );
         }
-        Msg::Done(Ok(mut snap)) => {
-            s.busy = false;
+        Msg::Done { poll, result } => {
+            if !s.requests.finish(poll) {
+                return Task::none();
+            }
+            let mut snap = match result {
+                Ok(snap) => snap,
+                Err(e) => {
+                    s.error = true;
+                    s.notice = e;
+                    return Task::none();
+                }
+            };
             if s.snapshot.is_none() && !snap.installed && !matches!(snap.active, Ok(true)) {
                 s.page = Page::Setup
             }
@@ -219,11 +265,6 @@ fn update(s: &mut State, msg: Msg) -> Task<Msg> {
                 }
             }
             s.snapshot = Some(snap);
-        }
-        Msg::Done(Err(e)) => {
-            s.busy = false;
-            s.error = true;
-            s.notice = e
         }
     }
     Task::none()
@@ -273,11 +314,11 @@ fn view(s: &State, _: window::Id) -> Element<'_, Msg> {
     });
     let control = if installed || active {
         if active {
-            action("Stop server", !s.busy, Action::Stop)
+            action("Stop server", !s.requests.busy, Action::Stop)
         } else {
             action(
                 "Start server",
-                !s.busy && status_error.is_none(),
+                !s.requests.busy && status_error.is_none(),
                 Action::Start,
             )
         }
@@ -349,7 +390,7 @@ fn view(s: &State, _: window::Id) -> Element<'_, Msg> {
                 .push(text("Server & client").size(22))
                 .push(text(concat!("Install both executables in ~/.local/bin and their systemd user units. ",
                     "Updating replaces the files and restarts a running broker.")))
-                .push(action(label, !s.busy, Action::Install))
+                .push(action(label, !s.requests.busy, Action::Install))
                 .push(text("Connection").size(19))
                 .push(text(remote_commander::socket().display().to_string()).font(Font::MONOSPACE).size(14).color(p.primary))
                 .push(text("The server runs independently of this window until you stop it or end your user session."))
@@ -360,17 +401,17 @@ fn view(s: &State, _: window::Id) -> Element<'_, Msg> {
         Page::Permissions => {
             let rule = store::Rule {
                 id: 0,
-                command: s.command.clone(),
+                command: s.command.trim().to_owned(),
                 project: s.project.clone(),
                 ask: s.ask,
             };
             let save = action(
                 "Save permission",
-                !s.busy && !s.command.is_empty(),
+                !s.requests.busy && !s.command.trim().is_empty(),
                 Action::Save(rule),
             );
-            let hints = "Use an absolute executable path and exact arguments. {n} matches a positive number. Commands run from / with host access. Never allow commands that print credentials.";
-            let command = text_input("/usr/bin/gh pr view {n} --repo owner/repo", &s.command)
+            let hints = "Enter one name per permission. * matches any number of characters and ? matches one. All arguments are allowed, including commands that can reveal credentials.";
+            let command = text_input("Command name or pattern, e.g. gh or git-*", &s.command)
                 .style(input_style)
                 .on_input(Msg::Command)
                 .padding(10);
@@ -383,7 +424,7 @@ fn view(s: &State, _: window::Id) -> Element<'_, Msg> {
             .padding(10);
             let ask = checkbox(s.ask).label("Ask every time").on_toggle(Msg::Ask);
             content = content
-                .push(text("Allow a command").size(22))
+                .push(text("Add a command").size(22))
                 .push(text(hints).size(15).color(muted))
                 .push(command)
                 .push(project)
@@ -412,7 +453,7 @@ fn view(s: &State, _: window::Id) -> Element<'_, Msg> {
                             ]
                             .spacing(4)
                             .width(Fill),
-                            action("Remove", !s.busy, Action::Delete(r.id))
+                            action("Remove", !s.requests.busy, Action::Delete(r.id))
                         ]
                         .align_y(Center)
                         .spacing(10),
@@ -437,8 +478,8 @@ fn view(s: &State, _: window::Id) -> Element<'_, Msg> {
                     .push(text(&e.label).font(Font::MONOSPACE).size(16))
                     .push(
                         row![
-                            action("Deny", !s.busy, Action::Decide(e.id, false)),
-                            action("Allow once", !s.busy, Action::Decide(e.id, true))
+                            action("Deny", !s.requests.busy, Action::Decide(e.id, false)),
+                            action("Allow once", !s.requests.busy, Action::Decide(e.id, true))
                         ]
                         .spacing(12),
                     );
@@ -535,4 +576,37 @@ fn view(s: &State, _: window::Id) -> Element<'_, Msg> {
         .height(Fill),
     );
     container(root).padding(26).width(Fill).height(Fill).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Requests;
+
+    #[test]
+    fn refresh_keeps_controls_enabled_and_deduplicates_ticks() {
+        let mut requests = Requests::default();
+        assert!(requests.begin(true));
+        assert!(!requests.busy);
+        assert!(!requests.begin(true));
+        assert!(requests.finish(true));
+        assert!(!requests.busy);
+    }
+
+    #[test]
+    fn click_supersedes_refresh_in_either_completion_order() {
+        for poll_first in [true, false] {
+            let mut requests = Requests::default();
+            assert!(requests.begin(true));
+            assert!(requests.begin(false));
+            assert!(requests.busy);
+            assert!(!requests.begin(false));
+            assert!(!requests.begin(true));
+            assert_eq!(requests.finish(poll_first), !poll_first);
+            assert_eq!(requests.busy, poll_first);
+            assert_eq!(requests.finish(!poll_first), poll_first);
+            assert!(!requests.busy);
+            assert!(requests.begin(true));
+            assert!(requests.finish(true));
+        }
+    }
 }

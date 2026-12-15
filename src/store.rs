@@ -61,18 +61,21 @@ pub struct Rule {
     pub project: String,
     pub ask: bool,
 }
+fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 255
+        && !matches!(name, "." | "..")
+        && !name.contains('/')
+        && !name.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
 impl Rule {
     pub fn save(&self, db: &Connection) -> Result<()> {
-        let words = shell_words::split(&self.command)?;
-        let exe = Path::new(words.first().context("Enter a command")?);
         ensure!(
-            exe.is_absolute() && exe.is_file(),
-            "Use an absolute executable path"
+            valid_name(&self.command),
+            "Enter one command name or wildcard, without paths or arguments"
         );
-        ensure!(
-            exe.metadata()?.permissions().mode() & 0o111 != 0,
-            "File is not executable"
-        );
+        glob::Pattern::new(&self.command)?;
         ensure!(
             self.project.is_empty()
                 || Path::new(&self.project).is_absolute() && Path::new(&self.project).is_dir(),
@@ -90,14 +93,26 @@ impl Rule {
                 .context("Project must be UTF-8")?
                 .to_owned()
         };
-        let cmd = shell_words::join(words);
-        db.execute("INSERT INTO rules(command,project,ask) VALUES(?,?,?) ON CONFLICT(command) DO UPDATE SET project=excluded.project,ask=excluded.ask",params![cmd,project,self.ask])?;
+        db.execute(
+            "INSERT INTO rules(command,project,ask) VALUES(?,?,?)
+             ON CONFLICT(command) DO UPDATE SET project=excluded.project,ask=excluded.ask",
+            params![self.command, project, self.ask],
+        )?;
         Ok(())
     }
     pub fn resolve(&self, req: &Request) -> Option<Vec<String>> {
         if !self.project.is_empty() && !req.directory.starts_with(&self.project) {
             return None;
         }
+        // Previously saved absolute paths retain their original argument constraints.
+        if self.command.contains('/') {
+            return self.resolve_exact(req);
+        }
+        let name = req.argv.first()?;
+        (valid_name(name) && glob::Pattern::new(&self.command).ok()?.matches(name))
+            .then(|| req.argv.clone())
+    }
+    fn resolve_exact(&self, req: &Request) -> Option<Vec<String>> {
         let mut words = shell_words::split(&self.command).ok()?;
         if words.len() != req.argv.len()
             || Path::new(words.first()?).file_name()?.to_str()? != req.argv.first()?
@@ -119,6 +134,14 @@ impl Rule {
         }
         Some(words)
     }
+}
+pub fn select_rule(db: &Connection, req: &Request) -> Result<Option<(Rule, Vec<String>)>> {
+    for rule in rules(db)? {
+        if let Some(words) = rule.resolve(req) {
+            return Ok(Some((rule, words)));
+        }
+    }
+    Ok(None)
 }
 pub fn rules(db: &Connection) -> Result<Vec<Rule>> {
     let mut stmt =
@@ -180,6 +203,33 @@ pub fn latest_pending() -> Result<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn patterns_match_only_incoming_names() {
+        let rule = Rule {
+            id: 1,
+            command: "gh-*".into(),
+            project: String::new(),
+            ask: true,
+        };
+        let mut req = Request {
+            version: 1,
+            directory: "/".into(),
+            argv: vec!["gh-future".into(), "two words".into()],
+        };
+        assert_eq!(rule.resolve(&req).unwrap(), req.argv);
+        for bad in [
+            "gh",
+            "gh-* extra",
+            "gh-../tool",
+            "./gh-tool",
+            "/bin/true",
+            "",
+        ] {
+            req.argv[0] = bad.into();
+            assert!(rule.resolve(&req).is_none());
+        }
+    }
+
     #[test]
     fn exact_arguments_only() {
         let r = Rule {

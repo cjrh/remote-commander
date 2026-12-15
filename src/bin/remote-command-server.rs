@@ -6,6 +6,8 @@ use nix::{
 use remote_commander::*;
 use rusqlite::{TransactionBehavior, params};
 use std::{
+    ffi::{OsStr, OsString},
+    os::unix::ffi::OsStrExt,
     os::{fd::FromRawFd, unix::process::ExitStatusExt},
     path::Component,
     process::Stdio,
@@ -18,6 +20,33 @@ use tokio::{
     sync::Semaphore,
     time::{sleep, timeout},
 };
+
+// Only the host service can select the search path. Never send request data to Fish.
+async fn host_path() -> Result<OsString> {
+    let path = match std::env::var_os("REMOTE_COMMAND_PATH_SHELL") {
+        Some(shell) if std::path::Path::new(&shell).is_file() => {
+            let mut cmd = tokio::process::Command::new(shell);
+            cmd.args(["-ic", r"builtin printf '\0%s\0' (string join : -- $PATH)"])
+                .stdin(Stdio::null())
+                .kill_on_drop(true);
+            let out = timeout(Duration::from_secs(5), cmd.output())
+                .await
+                .context("Fish PATH lookup timed out")??;
+            ensure!(out.status.success(), "Fish PATH lookup failed");
+            // Ignore interactive greetings before the NUL-delimited value.
+            let value = out
+                .stdout
+                .split(|b| *b == 0)
+                .nth(1)
+                .context("Fish returned no PATH")?;
+            OsStr::from_bytes(value).to_owned()
+        }
+        _ => std::env::var_os("PATH").context("Missing service PATH")?,
+    };
+    let path = std::env::join_paths(std::env::split_paths(&path).filter(|dir| dir.is_absolute()))?;
+    ensure!(!path.is_empty(), "No absolute directories on host PATH");
+    Ok(path)
+}
 
 #[tokio::main(worker_threads = 4)]
 async fn main() -> Result<()> {
@@ -41,6 +70,7 @@ async fn main() -> Result<()> {
         [],
     )?;
     drop(db);
+    let path = Arc::new(host_path().await?);
     let limit = Arc::new(Semaphore::new(8));
     let mut timer = tokio::time::interval(Duration::from_secs(60));
     loop {
@@ -50,10 +80,11 @@ async fn main() -> Result<()> {
                 let (mut io,_)=conn?;
                 if io.peer_cred()?.uid()!=getuid().as_raw(){continue}
                 let Ok(permit)=limit.clone().try_acquire_owned() else {continue};
+                let path = path.clone();
                 tokio::spawn(async move{
                     let _permit=permit;
                     let reply=match timeout(Duration::from_secs(3),receive::<Request>(&mut io,REQUEST_LIMIT)).await {
-                        Ok(Ok(req))=>handle(req,&mut io).await.unwrap_or_else(|e|{eprintln!("Request failed: {e}");Reply::error(125,"broker failed")}),
+                        Ok(Ok(req))=>handle(req,&mut io,&path).await.unwrap_or_else(|e|{eprintln!("Request failed: {e}");Reply::error(125,"broker failed")}),
                         _=>Reply::error(125,"invalid request")
                     };
                     let _=timeout(Duration::from_secs(5),send(&mut io,&reply,RESPONSE_LIMIT)).await;
@@ -63,7 +94,7 @@ async fn main() -> Result<()> {
     }
 }
 
-async fn handle(req: Request, io: &mut UnixStream) -> Result<Reply> {
+async fn handle(req: Request, io: &mut UnixStream, path: &OsStr) -> Result<Reply> {
     let mut db = store::open()?;
     let valid = req.version == 1
         && req.directory.is_absolute()
@@ -74,9 +105,7 @@ async fn handle(req: Request, io: &mut UnixStream) -> Result<Reply> {
     let (id, rule, words) = {
         // Serialize the policy check and claim with edits from the manager.
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let selected = store::rules(&tx)?
-            .into_iter()
-            .find_map(|r| r.resolve(&req).map(|w| (r, w)));
+        let selected = store::select_rule(&tx, &req)?;
         let Some((rule, words)) = selected.filter(|_| valid) else {
             tx.execute(
                 "INSERT INTO log(label,status) VALUES('Unmatched request','Denied')",
@@ -118,10 +147,8 @@ async fn handle(req: Request, io: &mut UnixStream) -> Result<Reply> {
         }
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         // Resolve in priority order again, including any newly added rules.
-        let current = store::rules(&tx)?
-            .into_iter()
-            .find_map(|r| r.resolve(&req).map(|w| (r.id, w)))
-            .is_some_and(|(rule_id, w)| rule_id == rule.id && w == words);
+        let current = store::select_rule(&tx, &req)?
+            .is_some_and(|(current, w)| current.id == rule.id && w == words);
         if !current {
             tx.execute(
                 "UPDATE log SET status='Revoked' WHERE id=? AND status='Approved'",
@@ -141,7 +168,7 @@ async fn handle(req: Request, io: &mut UnixStream) -> Result<Reply> {
         }
         tx.commit()?;
     }
-    let reply = execute(&words).await.unwrap_or_else(|e| {
+    let reply = execute(&words, path).await.unwrap_or_else(|e| {
         eprintln!("Invocation {id}: {e}");
         Reply::error(125, "command failed to start or exceeded output limit")
     });
@@ -161,13 +188,13 @@ async fn bounded(reader: impl AsyncRead + Unpin) -> Result<Vec<u8>> {
     ensure!(data.len() <= OUTPUT_LIMIT, "output too large");
     Ok(data)
 }
-async fn execute(words: &[String]) -> Result<Reply> {
+async fn execute(words: &[String], path: &OsStr) -> Result<Reply> {
     // Ignore caller environment, stdin and working tree, including repository-local helpers.
     let mut cmd = tokio::process::Command::new(&words[0]);
     cmd.args(&words[1..])
         .current_dir("/")
         .env_clear()
-        .env("PATH", "/usr/bin:/bin")
+        .env("PATH", path)
         .env("GH_PROMPT_DISABLED", "1")
         .env("GH_NO_UPDATE_NOTIFIER", "1")
         .env("GH_PAGER", "cat")
@@ -188,13 +215,22 @@ async fn execute(words: &[String]) -> Result<Reply> {
             cmd.env(key, value);
         }
     }
-    let mut child = cmd
+    let child = cmd
         .process_group(0)
         .kill_on_drop(true)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()?;
+        .spawn();
+    let mut child = match child {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Reply::error(
+                127,
+                "command or interpreter not found on host",
+            ));
+        }
+        other => other?,
+    };
     let pid = Pid::from_raw(child.id().context("missing pid")? as i32);
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
