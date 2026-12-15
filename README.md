@@ -94,8 +94,8 @@ tokens if the goal is to keep credentials away from the agent.
 
 ## Build and test
 
-Use Rust 2024 edition tooling and a sibling checkout of
-[iced-themer](https://github.com/cjrh/iced-themer) at `../iced-themer`.
+Use Rust 2024 edition tooling. Cargo fetches a pinned revision of
+[iced-themer](https://github.com/cjrh/iced-themer).
 Build all three binaries together so the GUI can find its helpers.
 
 ```sh
@@ -113,3 +113,19 @@ assets. A compatible Linux system with a graphical session, GPU drivers and
 a systemd user manager is required. The server runs outside the AppImage
 mount after installation. Use `journalctl --user -u remote-commander.service`
 for diagnostics.
+
+## GitHub releases
+
+From a clean, up-to-date `main` branch with cargo-release installed, preview
+a patch release with `cargo release patch`. When ready, run
+`cargo release patch --execute` to bump the version, commit and push to
+`origin` with a `vX.Y.Z` tag. The package is never published to crates.io.
+
+The tag triggers GitHub Actions to verify the version, run tests, build
+and smoke-test the x86-64 AppImage on Ubuntu 24.04, and attach it to a
+GitHub release before publishing. To test packaging without publishing,
+run **Release AppImage** manually from the Actions tab.
+
+## Licence
+
+[MIT](LICENSE)

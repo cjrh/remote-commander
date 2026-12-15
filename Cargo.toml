@@ -2,7 +2,8 @@
 name = "remote-commander"
 version = "0.1.0"
 edition = "2024"
-# A personal GUI binary, never published to crates.io.
+license = "MIT"
+repository = "https://github.com/cjrh/remote-commander"
 publish = false
 default-run = "remote-commander"
 
@@ -19,10 +20,7 @@ iced = { version = "0.14", default-features = false, features = [
     "x11",
     "wayland",
 ] }
-# Local sibling checkout. If you don't have iced-themer checked out next door,
-# swap this line for the git form:
-#   iced-themer = { git = "https://github.com/cjrh/iced-themer" }
-iced-themer = { path = "../iced-themer" }
+iced-themer = { git = "https://github.com/cjrh/iced-themer", rev = "83e420d3cc1e4b1a131dfae1366bdae06b559a61" }
 ksni = "0.3"
 tokio = { version = "1", features = ["macros", "sync", "process", "io-util", "net", "time", "rt-multi-thread"] }
 zbus = { version = "5", default-features = false, features = ["tokio"] }

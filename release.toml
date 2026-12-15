@@ -1,0 +1,7 @@
+allow-branch = ["main"]
+push-remote = "origin"
+publish = false
+tag = true
+push = true
+tag-name = "v{{version}}"
+pre-release-commit-message = "Release {{version}}"

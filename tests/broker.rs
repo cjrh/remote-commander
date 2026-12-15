@@ -37,7 +37,6 @@ fn live_client_server() {
     let socket = root.join("remote-commander/control.sock");
     let _server = Service(
         Command::new("systemd-socket-activate")
-            .arg("--now")
             .arg("-l")
             .arg(&socket)
             .arg("-E")

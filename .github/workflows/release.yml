@@ -1,0 +1,135 @@
+name: Release AppImage
+
+on:
+  push:
+    tags: ["v[0-9]+.*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: appimage-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  APPIMAGE_NAME: remote-commander-x86_64.AppImage
+
+jobs:
+  build:
+    name: Build and test the AppImage
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          rustup default 1.100.1
+
+      - name: Check tag against the Cargo version
+        if: github.ref_type == 'tag'
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          version=$(cargo metadata --locked --no-deps --format-version 1 |
+            jq -er '.packages[] | select(.name == "remote-commander") | .version')
+          if [[ "$RELEASE_TAG" != "v$version" ]]; then
+            printf 'Tag %s does not match v%s\n' "$RELEASE_TAG" "$version" >&2
+            exit 1
+          fi
+
+      - uses: extractions/setup-just@v3
+        with:
+          just-version: '1.59.0'
+
+      - name: Install build and smoke-test tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            binutils desktop-file-utils file libwayland-dev libxkbcommon-dev \
+            libxkbcommon-x11-0 libvulkan1 mesa-vulkan-drivers xauth xvfb
+          tools="$RUNNER_TEMP/appimage-tools"
+          install -d "$tools"
+          curl --fail --silent --show-error --location --retry 3 \
+            https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage \
+            --output "$tools/appimagetool"
+          printf '%s  %s\n' ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0 \
+            "$tools/appimagetool" | sha256sum --check
+          chmod +x "$tools/appimagetool"
+          printf '%s\n' "$tools" >> "$GITHUB_PATH"
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test clients and broker
+        run: cargo test --locked
+
+      - name: Build AppImage
+        run: just appimage
+
+      - name: Smoke-test AppImage
+        run: |
+          image="$PWD/target/appimage/$APPIMAGE_NAME"
+          cd "$RUNNER_TEMP"
+          "$image" --appimage-extract 'usr/bin/*'
+          test -x squashfs-root/usr/bin/remote-command-server
+          squashfs-root/usr/bin/remote-command --help
+
+          # The GUI should stay open until timeout. Exiting early indicates a startup failure.
+          status=0
+          xvfb-run -a timeout --kill-after=5s 10s \
+            env WGPU_BACKEND=vulkan "$image" --appimage-extract-and-run || status=$?
+          if [[ "$status" != 124 ]]; then
+            printf 'AppImage exited during startup with status %s\n' "$status" >&2
+            exit 1
+          fi
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: remote-commander-appimage-x86_64
+          path: target/appimage/${{ env.APPIMAGE_NAME }}
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub release
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: remote-commander-appimage-x86_64
+          path: dist
+
+      - name: Publish the verified AppImage
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          asset="dist/$APPIMAGE_NAME"
+          test -s "$asset"
+          if release=$(gh release view "$RELEASE_TAG" --json isDraft,assets); then
+            if [[ $(jq -r '.isDraft' <<< "$release") == false ]]; then
+              jq -e --arg name "$APPIMAGE_NAME" 'any(.assets[]; .name == $name and .size > 0)' <<< "$release"
+              exit 0
+            fi
+            gh release upload "$RELEASE_TAG" "$asset" --clobber
+          else
+            prerelease=()
+            if [[ ${RELEASE_TAG%%+*} == *-* ]]; then
+              prerelease=(--prerelease --latest=false)
+            fi
+            gh release create "$RELEASE_TAG" "$asset" --verify-tag --generate-notes --draft "${prerelease[@]}"
+          fi
+          gh release edit "$RELEASE_TAG" --draft=false

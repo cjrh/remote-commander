@@ -1106,6 +1106,7 @@ dependencies = [
 [[package]]
 name = "iced-themer"
 version = "0.3.1"
+source = "git+https://github.com/cjrh/iced-themer?rev=83e420d3cc1e4b1a131dfae1366bdae06b559a61#83e420d3cc1e4b1a131dfae1366bdae06b559a61"
 dependencies = [
  "farver",
  "iced_core",

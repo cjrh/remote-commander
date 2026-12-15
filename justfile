@@ -16,6 +16,7 @@ appimage:
     for bin in remote-commander remote-command-server remote-command; do
         install -Dm755 "target/release/$bin" "$dir/usr/bin/$bin"
     done
+    install -Dm644 LICENSE "$dir/usr/share/doc/remote-commander/LICENSE"
     install -Dm644 packaging/remote-commander.desktop "$dir/usr/share/applications/remote-commander.desktop"
     install -Dm644 packaging/remote-commander.svg "$dir/usr/share/icons/hicolor/scalable/apps/remote-commander.svg"
     ln -s usr/bin/remote-commander "$dir/AppRun"
